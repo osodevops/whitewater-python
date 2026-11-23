@@ -134,7 +134,15 @@ def stub():
         if path == "/v1/writers/append":
             return 200, APPEND_OK
         if path == "/v1/writers/append-batch":
-            return 200, {"results": [APPEND_OK, APPEND_OK], "feedback": {}}
+            if state.get("batch_script"):
+                nxt = state["batch_script"].pop(0)
+                return nxt
+            records = json.loads(body).get("records", [])
+            return 200, {
+                "results": [dict(APPEND_OK, cursor="c%d" % (i + 1))
+                            for i in range(len(records))],
+                "feedback": {},
+            }
         if path == "/v1/feeds/append":
             return 200, dict(APPEND_OK, deduplicated=True)
         if path == "/v1/state-stores/mutate":

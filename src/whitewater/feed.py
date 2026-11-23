@@ -29,7 +29,14 @@ from typing import Callable, Dict, Generic, List, Optional, TypeVar, Union
 from . import codecs as codecs_module
 from ._transport import Transport
 from .codecs import Codec
-from .errors import Refused, WhitewaterError
+from .errors import (
+    AmbiguousResult,
+    Refused,
+    StaleSession,
+    Unavailable,
+    WhitewaterError,
+)
+from concurrent.futures import Future
 from .models import (
     AppendBatchResult,
     AppendResult,
@@ -157,6 +164,9 @@ class FeedReaderPage(Generic[K, V]):
     retry_after_ms: int
 
 
+_WRITE_STOP = object()
+
+
 class FeedWriter(Generic[K, V]):
     """A session-bound Writer with the feed's codecs applied — the
     session epoch and request identities stay inside the handle::
@@ -166,10 +176,28 @@ class FeedWriter(Generic[K, V]):
         writer.append_all([FeedEvent("o3", o3), FeedEvent("o4", o4)])
     """
 
-    def __init__(self, session_client, key_codec: Codec[K], value_codec: Codec[V]):
+    def __init__(
+        self,
+        session_client,
+        key_codec: Codec[K],
+        value_codec: Codec[V],
+        *,
+        reopen: Optional[Callable[[], "WriterSessionClient"]] = None,
+        linger: float = 0.005,
+        max_batch_records: int = 256,
+    ):
         self._session = session_client
         self._key_codec = key_codec
         self._value_codec = value_codec
+        # ``reopen`` rebinds a fresh session epoch after StaleSession;
+        # stable request identities make resubmits dedupe server-side.
+        self._reopen = reopen
+        self._linger = linger
+        self._max_batch_records = max_batch_records
+        self._write_lock = threading.Lock()
+        self._write_queue: "queue.Queue" = queue.Queue(maxsize=4096)
+        self._closed = False
+        self._sender: Optional[threading.Thread] = None
 
     @property
     def writer(self) -> str:
@@ -184,6 +212,32 @@ class FeedWriter(Generic[K, V]):
             self._session.use_compression(enabled),
             self._key_codec,
             self._value_codec,
+            reopen=self._reopen,
+            linger=self._linger,
+            max_batch_records=self._max_batch_records,
+        )
+
+    def linger(self, seconds: float) -> "FeedWriter[K, V]":
+        """Coalescing window before the first ``write`` — mirrors the
+        Java ``.linger(Duration)`` builder knob (default 5 ms)."""
+        clone = self._clone()
+        clone._linger = seconds
+        return clone
+
+    def max_batch_records(self, count: int) -> "FeedWriter[K, V]":
+        """Cap one coalesced commit (default 256)."""
+        clone = self._clone()
+        clone._max_batch_records = count
+        return clone
+
+    def _clone(self) -> "FeedWriter[K, V]":
+        return FeedWriter(
+            self._session,
+            self._key_codec,
+            self._value_codec,
+            reopen=self._reopen,
+            linger=self._linger,
+            max_batch_records=self._max_batch_records,
         )
 
     def append(
@@ -231,6 +285,173 @@ class FeedWriter(Generic[K, V]):
                 for e in events
             ]
         )
+
+    # ---- always-async coalesced writes ----------------------------------
+
+    def write(
+        self,
+        key: Optional[K],
+        value: Optional[V],
+        *,
+        callback: Optional[Callable] = None,
+        request_id: Optional[uuid.UUID] = None,
+        event_time_ns: Optional[int] = None,
+        metadata: Optional[Dict[str, bytes]] = None,
+    ) -> "Future[AppendResult]":
+        """The always-async write path: queues the record and returns a
+        :class:`~concurrent.futures.Future` resolving once the coalesced
+        batch majority-commits — ``future.result(timeout)`` yields the
+        :class:`AppendResult` ack. ``callback(result, error)`` receives
+        the same outcome. ``append``/``append_all`` remain the manual
+        forms."""
+        return self.write_event(
+            FeedEvent(
+                key,
+                value,
+                request_id=request_id,
+                event_time_ns=event_time_ns,
+                metadata=metadata or {},
+            ),
+            callback=callback,
+        )
+
+    def write_event(
+        self,
+        event: FeedEvent[K, V],
+        *,
+        callback: Optional[Callable] = None,
+    ) -> "Future[AppendResult]":
+        """Queue one typed event for the coalescing sender — pin
+        ``request_id`` for caller-driven retries (identical retries
+        dedupe server-side)."""
+        future: "Future[AppendResult]" = Future()
+        record = {
+            # Pin the stable request identity at enqueue: resubmits
+            # after a StaleSession reopen carry the same id.
+            "request_id": event.request_id or uuid.uuid4(),
+            "key": self._key_codec.encode(event.key)
+            if event.key is not None
+            else None,
+            "payload": self._value_codec.encode(event.value)
+            if event.value is not None
+            else None,
+            "event_time_ns": event.event_time_ns,
+            "metadata": event.metadata,
+        }
+        pending = (record, future, callback)
+        # Check-and-enqueue under the lock so a racing close() either
+        # fails the write or the sender drain provably sees it.
+        with self._write_lock:
+            if self._closed:
+                future.set_exception(
+                    WhitewaterError(0, None, "whitewater: writer closed")
+                )
+                return future
+            if self._sender is None:
+                self._sender = threading.Thread(
+                    target=self._run_sender,
+                    daemon=True,
+                    name="whitewater-writer",
+                )
+                self._sender.start()
+            self._write_queue.put(pending)
+        return future
+
+    def pending(self) -> int:
+        """Queued-not-yet-delivered writes — diagnostics only."""
+        return self._write_queue.qsize()
+
+    def close(self) -> None:
+        """Flush queued writes, deliver them, then stop the sender —
+        writes queued before close still complete; later writes fail."""
+        with self._write_lock:
+            self._closed = True
+            self._write_queue.put(_WRITE_STOP)
+        if self._sender is not None:
+            self._sender.join()
+
+    def _run_sender(self) -> None:
+        batch: List[tuple] = []
+        while True:
+            try:
+                item = self._write_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if item is _WRITE_STOP:
+                self._deliver(batch)
+                return
+            batch.append(item)
+            # Linger window: keep draining until the batch fills or
+            # the window expires.
+            deadline = time.monotonic() + self._linger
+            while len(batch) < self._max_batch_records:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    nxt = self._write_queue.get(timeout=remaining)
+                except queue.Empty:
+                    break
+                if nxt is _WRITE_STOP:
+                    self._deliver(batch)
+                    return
+                batch.append(nxt)
+            self._deliver(batch)
+            batch = []
+
+    def _deliver(self, batch: List[tuple]) -> None:
+        """Post one append-batch commit with the Java parity retry
+        contract: StaleSession rebinds a fresh epoch and resubmits,
+        Unavailable/AmbiguousResult retry bounded-ly, a definitive
+        refusal fails the batch whole."""
+        if not batch:
+            return
+        records = [record for record, _future, _cb in batch]
+        last: Optional[BaseException] = None
+        attempt = 0
+        while attempt < 3:
+            try:
+                outcome = self._session.append_batch(records)
+            except StaleSession as exc:
+                last = exc
+                attempt += 1
+                try:
+                    if self._reopen is None:
+                        raise exc
+                    self._session = self._reopen()
+                except Exception as reopen_error:
+                    last = reopen_error
+                    if attempt >= 3:
+                        break
+                    time.sleep(0.1)
+                continue
+            except (Unavailable, AmbiguousResult) as exc:
+                last = exc
+                attempt += 1
+                if attempt < 3:
+                    time.sleep(0.1)
+                continue
+            except Exception as exc:
+                last = exc
+                break
+            if len(outcome.results) != len(batch):
+                last = WhitewaterError(
+                    0,
+                    None,
+                    "whitewater: batch result did not cover every record",
+                )
+                break
+            for (_record, future, callback), result in zip(
+                batch, outcome.results
+            ):
+                future.set_result(result)
+                if callback is not None:
+                    callback(result, None)
+            return
+        for _record, future, callback in batch:
+            future.set_exception(last)
+            if callback is not None:
+                callback(None, last)
 
 
 class FeedReader(Generic[K, V]):
@@ -448,7 +669,15 @@ class Feed(Generic[K, V]):
         self._ensure_writer(writer_name)
         session_epoch = self._open_writer_session(writer_name)
         session = self._client._writer(writer_name, session_epoch)
-        return FeedWriter(session, self.key_codec, self.value_codec)
+
+        def _reopen():
+            return self._client._writer(
+                writer_name, self._open_writer_session(writer_name)
+            )
+
+        return FeedWriter(
+            session, self.key_codec, self.value_codec, reopen=_reopen
+        )
 
     def append(
         self,

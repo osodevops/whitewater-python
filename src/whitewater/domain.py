@@ -719,7 +719,16 @@ class WriterBuilder(Generic[K, V]):
         self._feed._ensure_writer(writer_id)
         session_epoch = self._feed._open_writer_session(writer_id)
         session = self._client._writer(writer_id, session_epoch)
-        return FeedWriter(session, self._feed.key_codec, self._feed.value_codec)
+
+        def _reopen():
+            return self._client._writer(
+                writer_id, self._feed._open_writer_session(writer_id)
+            )
+
+        return FeedWriter(
+            session, self._feed.key_codec, self._feed.value_codec,
+            reopen=_reopen,
+        )
 
     def _require_id(self) -> str:
         if self._writer_id is None:

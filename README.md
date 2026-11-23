@@ -228,28 +228,47 @@ DLQ, idempotent outputs, counters — is
 ### Writing
 
 ```python
-# Declares shop.ingest and blocks until the record is
-# majority-committed (at least 2 of 3 Nodes):
+# Declares shop.ingest — write() is the always-async default: it queues
+# the record and returns a concurrent.futures.Future resolving once the
+# coalesced batch majority-commits (at least 2 of 3 Nodes):
 writer = orders.writer("ingest")
-appended = writer.append("order-42", Order("order-42", 99))
+future = writer.write("order-42", Order("order-42", 99))
+appended = future.result(timeout=10)
 # appended: message_id, cursor, deduplicated, durability — the ack payload
+
+# Or take the callback — (result, error) once the commit lands:
+writer.write("order-43", Order("order-43", 1),
+             callback=lambda result, error: print(result.message_id))
 
 # Idempotent events: pin request_id for caller-driven retries —
 # the same identity replays its committed result instead of writing twice.
-writer.append_event(FeedEvent.of("order-42", Order("order-42", 99))
-                    .with_request_id("a-stable-request-uuid")
-                    .with_event_time_ns(event_time_ns)
-                    .with_metadata({"source": b"api"}))
+writer.write_event(FeedEvent("order-42", Order("order-42", 99))
+                   .with_request_id(uuid.UUID("a-stable-request-uuid"))
+                   .with_event_time_ns(event_time_ns)
+                   .with_metadata({"source": b"api"}))
+```
 
-# One commit for a group of records:
+A per-writer daemon thread coalesces queued writes into one
+`append-batch` commit — `writer.linger(seconds)` (default 5 ms) and
+`writer.max_batch_records(n)` (default 256) tune the batching,
+`writer.pending()` reports queued-not-yet-delivered writes, and
+`writer.close()` flushes everything queued before returning. Each
+record keeps its stable request id through retries, so a timed-out
+resubmit deduplicates server-side. `append`/`append_event`/`append_all`
+remain as the manual blocking forms:
+
+```python
+# Blocking write — one commit per call, returns the ack directly:
+appended = writer.append("order-42", Order("order-42", 99))
+
+# One explicit commit for a group of records:
 writer.append_all([e1, e2])
 ```
 
-Every append carries an idempotent `request_id` — retrying a timed-out
-append with the same identity deduplicates; reusing it with different
-contents is refused. Writers are epoch-fenced sessions: a second writer
-claiming `ingest` fences the first, so an ambiguous timeout can never
-double-commit under retry. `use_compression` opts into LZ4; record
+Writers are epoch-fenced sessions: a second writer claiming `ingest`
+fences the first, and the sender reopens automatically — resubmitted
+records still carry their original request id, so an ambiguous timeout
+can never double-commit. `use_compression` opts into LZ4; record
 `event_time_ns`/`ingest_time_ns` are Python `int`s (arbitrary
 precision) traveling as decimal strings on the wire — the full signed
 64-bit nanosecond range round-trips exactly.
@@ -481,7 +500,8 @@ classes are the explicit escape hatches for the same wire contract.
 | `records` `fetch` `load(start, sink)` | limit, cursor, `ReaderStart` | Committed history reads |
 | `writer` `reader` `subscribe` `consumer` `view` `view_types` | name, options | Bound sessions + loops |
 | **Writing** | | |
-| `FeedWriter.append(k, v)` `append_event` `append_all` | key, value, `FeedEvent` | Blocking write — `AppendResult` on majority commit |
+| `FeedWriter.write(k, v)` `write_event` | key, value, `FeedEvent`, `callback` | Always-async write — `Future[AppendResult]`, ack on majority commit; sender coalesces into batches (`linger`, `max_batch_records`, `pending`, `close`) |
+| `FeedWriter.append(k, v)` `append_event` `append_all` | key, value, `FeedEvent` | Manual blocking write — `AppendResult` on majority commit |
 | `FeedEvent.with_request_id` `.with_event_time_ns` `.with_metadata` `.text_metadata` | id, epoch-ns, metadata | Idempotency + event fields |
 | `session_epoch` `use_compression` | — | Session + lifecycle |
 | **Reading** | | |
