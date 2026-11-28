@@ -478,6 +478,10 @@ class SchemaRegistry:
 
     def set_cache_ttl(self, seconds: float) -> "SchemaRegistry":
         self._cache_ttl = max(0.0, float(seconds))
+        cap_exp = time.monotonic() + self._cache_ttl
+        for k, (entry, val, exp) in list(self._slot_cache.items()):
+            if entry is not None and exp > cap_exp:
+                self._slot_cache[k] = (entry, val, cap_exp)
         return self
 
     @property

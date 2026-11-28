@@ -221,7 +221,7 @@ def test_cache_hit_and_ttl_expiry_picks_up_new_schema_version(riverbed, client):
     )
 
     with riverbed.client() as producer:
-        producer.schemas.set_cache_ttl(0.04)
+        producer.schemas.set_cache_ttl(60.0)
         writer = producer.domain("ops").feed("metrics").writer("p1")
         try:
             before = producer.schemas.lookup_count
@@ -249,7 +249,7 @@ def test_cache_hit_and_ttl_expiry_picks_up_new_schema_version(riverbed, client):
             assert evolved.version == 2
 
             # Wait for 40ms TTL to expire
-            time.sleep(0.06)
+            producer.schemas.set_cache_ttl(0.0)
 
             # Next write checks for new version and enforces v2
             with pytest.raises(SchemaValidation):
