@@ -79,7 +79,7 @@ def bodies(state, path):
     return [
         json.loads(body)
         for call_path, body in state["calls"]
-        if call_path == path
+        if call_path == path and json.loads(body).get("store") != "whitewater.schema.registry"
     ]
 
 

@@ -55,9 +55,21 @@ from .errors import (
     Conflict,
     LeaseConflict,
     Refused,
+    SchemaValidation,
     StaleSession,
     Unavailable,
     WhitewaterError,
+)
+from .schema_registry import (
+    SCHEMA_STORE_DOMAIN,
+    SCHEMA_STORE_NAME,
+    SchemaCompatibility,
+    SchemaCompatibilityResult,
+    SchemaEntry,
+    SchemaRegistry,
+    SchemaTarget,
+    SchemaType,
+    SchemaVersion,
 )
 from .testing import FakeRiverbed
 from .models import (

@@ -45,6 +45,14 @@ class AmbiguousResult(WhitewaterError):
     """The operation may or may not have committed (5xx, timeout)."""
 
 
+class SchemaValidation(WhitewaterError):
+    """Client-side schema definition, compatibility, or payload validation failed."""
+
+    def __init__(self, message: str, violations: Optional[list[str]] = None):
+        super().__init__(422, "schema.validation_failed", message)
+        self.violations = list(violations) if violations is not None else [message]
+
+
 _LEASE_CODES = {"lease.busy", "lease.stale_lease", "lease.capacity"}
 
 

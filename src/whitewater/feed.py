@@ -338,6 +338,13 @@ class FeedWriter(Generic[K, V]):
             "event_time_ns": event.event_time_ns,
             "metadata": event.metadata,
         }
+        try:
+            self._session.validate_write(record["key"], record["payload"])
+        except Exception as exc:
+            future.set_exception(exc)
+            if callback is not None:
+                callback(None, exc)
+            return future
         pending = (record, future, callback)
         # Check-and-enqueue under the lock so a racing close() either
         # fails the write or the sender drain provably sees it.

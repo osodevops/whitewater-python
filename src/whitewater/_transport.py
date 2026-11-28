@@ -23,6 +23,8 @@ class Transport:
         self._api_key = api_key
         self._cycle = itertools.cycle(range(len(self._endpoints)))
         self._http = httpx.Client(timeout=timeout)
+        from .schema_registry import SchemaRegistry
+        self.schema_registry = SchemaRegistry(self)
 
     def close(self) -> None:
         self._http.close()

@@ -75,6 +75,11 @@ class WriterSessionClient:
     def use_compression(self, enabled: bool = True) -> "WriterSessionClient":
         return WriterSessionClient(self._transport, self._writer, self._session_epoch, compression=enabled)
 
+    def validate_write(self, key: Optional[bytes], payload: Optional[bytes]) -> None:
+        feed = self._transport.schema_registry.feed_for_writer(self._writer)
+        if feed:
+            self._transport.schema_registry.validate_resource_write(feed, key, payload)
+
     def append(
         self,
         key: Optional[bytes],
@@ -84,6 +89,7 @@ class WriterSessionClient:
         event_time_ns: Optional[int] = None,
         metadata: Optional[Dict[str, bytes]] = None,
     ) -> AppendResult:
+        self.validate_write(key, payload)
         body = _wire.append_request(
             request_id or uuid.uuid4(),
             self._writer,
@@ -100,6 +106,8 @@ class WriterSessionClient:
     def append_batch(self, records: List[dict]) -> AppendBatchResult:
         """Append many records; each entry takes request_id/key/payload/
         event_time_ns/metadata as in :meth:`append`."""
+        for r in records:
+            self.validate_write(r.get("key"), r.get("payload"))
         body = {
             "records": [
                 _wire.append_request(
@@ -342,6 +350,7 @@ class FeedClient:
 
     def append(self, feed: str, record: FeedAppend) -> AppendResult:
         """Ad-hoc append; identical ``request_id`` retries dedupe."""
+        self._transport.schema_registry.validate_resource_write(feed, record.key, record.payload)
         body = _wire.feed_append_request(feed, record)
         if self._compression:
             body["use_compression"] = True
@@ -611,8 +620,11 @@ class WhitewaterClient:
 
     def _create_writer(self, name: str, feed: str) -> ControlExecution:
         """``CREATE WRITER <name> TO <feed>``"""
+        r_name = _resource(name)
+        f_name = _dotted(feed)
+        self._transport.schema_registry.register_writer_feed(r_name, f_name)
         return self.wcl(
-            f"CREATE WRITER {_resource(name)} TO {_dotted(feed)}"
+            f"CREATE WRITER {r_name} TO {f_name}"
         )
 
     def _create_reader(
@@ -1073,6 +1085,43 @@ class WhitewaterClient:
         return decode_hot_keys(
             self._transport.get("/v1/admin/demand/hot-keys"))
 
+    @property
+    def schemas(self):
+        return self._transport.schema_registry
+
+    def update_schema(self, resource: str, definition: str, target, schema_type, compatibility=None):
+        return self._transport.schema_registry.update_schema(resource, definition, target, schema_type, compatibility)
+
+    def get_schema(self, resource: str, target):
+        return self._transport.schema_registry.get_schema(resource, target)
+
+    def list_schemas(self):
+        return self._transport.schema_registry.list_schemas()
+
+    def check_schema_compatibility(self, resource: str, definition: str, target, schema_type):
+        return self._transport.schema_registry.check_compatibility(resource, definition, target, schema_type)
+
+    def update_schema_compatibility(self, resource: str, target, compatibility):
+        return self._transport.schema_registry.update_compatibility(resource, target, compatibility)
+
+    def link_schema(self, source_resource: str, source_target, linked_resource: str, linked_target):
+        return self._transport.schema_registry.link_schema(source_resource, source_target, linked_resource, linked_target)
+
+    def unlink_schema(self, source_resource: str, source_target, linked_resource: str, linked_target):
+        return self._transport.schema_registry.unlink_schema(source_resource, source_target, linked_resource, linked_target)
+
+    def replicate_schema_to(self, target_client: "WhitewaterClient", source_cluster: str, resource: str, target):
+        entry = self.get_schema(resource, target)
+        if entry is None:
+            raise Refused(404, "schema.not_found", f"Schema not found for {resource}")
+        return target_client.schemas.replicate_entry(entry, source_cluster)
+
+    def remove_schema(self, resource: str, target) -> bool:
+        return self._transport.schema_registry.remove_schema(resource, target)
+
+    def refresh_schemas(self) -> None:
+        self._transport.schema_registry.refresh_cache()
+
 
 class StateStore:
     """A thin facade over one node-side StateStore — the durable RF3 +
@@ -1116,6 +1165,9 @@ class StateStore:
         default_key: Optional[str] = None,
         key_set_cls=None,
     ):
+        from .schema_registry import is_reserved_schema_store_name
+        if transport is not None and is_reserved_schema_store_name(name):
+            raise ValueError("whitewater.schema.registry is an internal schema registry store; use update_schema / get_schema / list_schemas")
         self._transport = transport
         self.name = _dotted(name)
         self._named_keys: List[NamedKey] = []
@@ -1269,13 +1321,16 @@ class StateStore:
             resolved_named = {self._resolve_default_key_name(): named}
         else:
             resolved_named = named
+        k_bytes = self._key_codec.encode(key)
+        p_bytes = self._value_codec.encode(payload)
+        self._bound().schema_registry.validate_resource_write(self.name, k_bytes, p_bytes)
         body: Dict[str, Any] = {
             "store": self.name,
             "mutation_id": str(mutation_id or uuid.uuid4()),
             "op": {
                 "kind": "put_row",
-                "key_base64": _wire.b64(self._key_codec.encode(key)),
-                "payload_base64": _wire.b64(self._value_codec.encode(payload)),
+                "key_base64": _wire.b64(k_bytes),
+                "payload_base64": _wire.b64(p_bytes),
             },
         }
         if resolved_named:
@@ -1452,6 +1507,9 @@ class StateStoresClient:
         project typed values; extractors on a manual store are refused."""
         if not isinstance(spec, StateStore):
             raise TypeError("define() takes a StateStore spec — use StateStore.named(name)")
+        from .schema_registry import is_reserved_schema_store_name
+        if is_reserved_schema_store_name(spec.name):
+            raise ValueError("whitewater.schema.registry is an internal schema registry store and cannot be registered directly")
         if source is None and any(key.extractor is not None for key in spec.named_keys):
             raise ValueError(
                 "named-key extractors apply to feed-sourced StateStores; "
