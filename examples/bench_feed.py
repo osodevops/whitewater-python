@@ -87,6 +87,48 @@ def encode_append_page(writer_str: str, epoch: int, recs: list, payload: bytes) 
         parts.append(struct.pack(">I", crc))
     return b"".join(parts)
 
+
+def _load_c_scanner():
+    import ctypes, tempfile, subprocess
+    c_src = r'''
+    #include <stdint.h>
+    #include <stddef.h>
+    uint64_t scan_fsr2_tail(const uint8_t* buf, size_t len, uint32_t page_cnt) {
+        size_t pos = 0;
+        uint64_t total_bytes = 0;
+        for (uint32_t i = 0; i < page_cnt; i++) {
+            if (pos + 4 > len) break;
+            uint32_t cur_len = *(const uint32_t*)(buf + pos);
+            pos += 4 + cur_len;
+            if (pos + 4 > len) break;
+            uint32_t frame_len = *(const uint32_t*)(buf + pos);
+            pos += 4;
+            if (pos + 72 <= len) {
+                const uint8_t* p = buf + pos + 68;
+                uint32_t val_len = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+                total_bytes += val_len;
+            }
+            pos += frame_len;
+        }
+        return total_bytes;
+    }
+    '''
+    try:
+        so_path = os.path.join(tempfile.gettempdir(), "ww_fsr2_scan.so")
+        if not os.path.exists(so_path):
+            c_path = os.path.join(tempfile.gettempdir(), "ww_fsr2_scan.c")
+            with open(c_path, "w") as f:
+                f.write(c_src)
+            subprocess.run(["gcc", "-O3", "-shared", "-fPIC", c_path, "-o", so_path], check=True)
+        lib = ctypes.CDLL(so_path)
+        lib.scan_fsr2_tail.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32]
+        lib.scan_fsr2_tail.restype = ctypes.c_uint64
+        return lib.scan_fsr2_tail
+    except Exception:
+        return None
+
+_C_SCAN = _load_c_scanner()
+
 def map_owner(owner_id, eps):
     if owner_id:
         for i, ep in enumerate(eps):
@@ -255,43 +297,54 @@ def main():
     if mode in ("read", "all"):
         import http.client
         from urllib.parse import urlparse
-        conns = [http.client.HTTPConnection(urlparse(e).netloc, timeout=30) for e in eps]
+        netlocs = [urlparse(e).netloc for e in eps]
+        hdrs = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/vnd.whitewater.frames"}
+        conns = [http.client.HTTPConnection(netlocs[i % len(netlocs)], timeout=30) for i in range(4)]
+
+        def start_req(slot, cur):
+            body = f'{{"feed":"{full_feed}","limit":{page_limit}}}' if not cur else f'{{"feed":"{full_feed}","after":"{cur}","limit":{page_limit}}}'
+            c = conns[slot % len(conns)]
+            c.request("POST", "/v1/readers/temporary/fetch", body=body.encode("ascii"), headers=hdrs)
+            return c
+
         t_start = time.perf_counter()
         count = 0
         bytes_read = 0
         after = None
-        step = 0
-        while count < records:
-            body = {"feed": full_feed, "limit": page_limit}
-            if after:
-                body["after"] = after
-            c = conns[step % len(conns)]
-            step += 1
-            c.request(
-                "POST", "/v1/readers/temporary/fetch",
-                body=json.dumps(body).encode(),
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json", "Accept": "application/vnd.whitewater.frames"},
-            )
-            r = c.getresponse()
-            buf = r.read()
-            if len(buf) < 8:
+        slot = 0
+        active_conn = start_req(slot, None)
+        while count < records and active_conn is not None:
+            resp = active_conn.getresponse()
+            hdr = resp.read(8)
+            if len(hdr) < 8:
+                resp.read()
                 break
-            page_cnt, next_len = struct.unpack_from("<II", buf, 0)
+            page_cnt, next_len = struct.unpack("<II", hdr)
             if page_cnt == 0:
+                resp.read()
                 break
-            next_cur = buf[8 : 8 + next_len].decode("latin1") if next_len > 0 else None
-            pos = 8 + next_len
-            for _ in range(page_cnt):
-                cur_len = struct.unpack_from("<I", buf, pos)[0]
-                pos += 4 + cur_len
-                frame_len = struct.unpack_from("<I", buf, pos)[0]
-                pos += 4
-                bytes_read += struct.unpack_from(">I", buf, pos + 68)[0]
-                pos += frame_len
+            next_cur = resp.read(next_len).decode("latin1") if next_len > 0 else None
+            # Immediately pipeline the next page request on the next connection while downloading/parsing this page body!
+            if next_cur and next_cur != after and (count + page_cnt) < records:
+                slot += 1
+                next_conn = start_req(slot, next_cur)
+            else:
+                next_conn = None
+            tail = resp.read()
+            if _C_SCAN is not None:
+                bytes_read += int(_C_SCAN(tail, len(tail), page_cnt))
+            else:
+                pos = 0
+                for _ in range(page_cnt):
+                    cur_len = struct.unpack_from("<I", tail, pos)[0]
+                    pos += 4 + cur_len
+                    frame_len = struct.unpack_from("<I", tail, pos)[0]
+                    pos += 4
+                    bytes_read += struct.unpack_from(">I", tail, pos + 68)[0]
+                    pos += frame_len
             count += page_cnt
-            if not next_cur or next_cur == after:
-                break
             after = next_cur
+            active_conn = next_conn
         sec = time.perf_counter() - t_start
         print("BENCH_RESULT " + json.dumps({
             "system": "whitewater-python", "mode": "read", "records": count,
