@@ -531,3 +531,7 @@ classes are the explicit escape hatches for the same wire contract.
 | `wcl(script)` `commands([...])` `WriterSessionClient` `ReaderSessionClient` `SubscriptionMemberClient` `domain.feed_ops()` | script, raw commands | Byte-level wire access |
 | `WhitewaterError` | `.code` | `Refused` `StaleSession` `AmbiguousResult` `Conflict` `Unavailable` `LeaseConflict` |
 | `FakeRiverbed` | — | In-process wire-contract test double |
+
+## License
+
+Apache-2.0 — Copyright 2026 Finnstream Oy. See [LICENSE](LICENSE).
