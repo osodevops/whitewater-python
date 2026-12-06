@@ -1281,6 +1281,8 @@ class StateStore:
             else None,
             applied_cursor=row.applied_cursor,
             freshness=row.freshness,
+            metadata=row.metadata,
+            updated_at_ns=row.updated_at_ns,
         )
 
     def _decode_rows(self, rows: StoreRows) -> StoreRows:
@@ -1307,10 +1309,13 @@ class StateStore:
         payload,
         named: Any = None,
         mutation_id: Optional[uuid.UUID] = None,
+        metadata: Optional[Dict[str, bytes]] = None,
     ) -> MutationResult:
         """Insert or replace one row. ``named`` accepts a :class:`StoreKeySet`,
         a builder callable ``lambda k: ...``, a single ``str`` default secondary
-        key value, or a ``dict``."""
+        key value, or a ``dict``. ``metadata`` carries optional record Metadata —
+        the same writer-supplied key/value bytes Feed records accept; a put
+        replaces the row wholesale, so pass the metadata the row should keep."""
         if isinstance(named, AbstractStoreKeySet) or hasattr(named, "to_dict"):
             resolved_named = named.to_dict()
         elif callable(named):
@@ -1335,6 +1340,10 @@ class StateStore:
         }
         if resolved_named:
             body["op"]["named"] = _wire.named_values(resolved_named)
+        if metadata:
+            body["op"]["metadata_base64"] = {
+                name: _wire.b64(value) for name, value in metadata.items()
+            }
         return _wire.mutation_result(
             self._bound().post("/v1/state-stores/mutate", body)
         )
@@ -1363,6 +1372,8 @@ class StateStore:
             payload=self._value_codec.decode(_wire.unb64(response["payload_base64"])),
             applied_cursor=response.get("applied_cursor"),
             freshness=_wire.store_freshness(response),
+            metadata=_wire.row_metadata(response),
+            updated_at_ns=_wire.row_updated_at_ns(response),
         )
 
     def get_by(

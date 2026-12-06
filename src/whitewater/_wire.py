@@ -219,11 +219,30 @@ def store_freshness(body: dict) -> StoreFreshness:
     )
 
 
+def row_metadata(node: dict):
+    raw = node.get("metadata_base64")
+    if not isinstance(raw, dict):
+        return None
+    return {name: unb64(value) for name, value in raw.items() if isinstance(value, str)}
+
+
+def row_updated_at_ns(node: dict) -> int:
+    value = node.get("updated_at_ns")
+    if value is None:
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
 def store_row(node: dict) -> StoreRow:
     return StoreRow(
         key=unb64(node["key_base64"]),
         payload=unb64(node["payload_base64"]),
         applied_cursor=node.get("applied_cursor"),
+        metadata=row_metadata(node),
+        updated_at_ns=row_updated_at_ns(node),
     )
 
 
@@ -235,6 +254,8 @@ def store_rows(body: dict) -> StoreRows:
             payload=row.payload,
             applied_cursor=row.applied_cursor,
             freshness=freshness,
+            metadata=row.metadata,
+            updated_at_ns=row.updated_at_ns,
         )
         for row in (store_row(node) for node in body.get("rows", []))
     ]

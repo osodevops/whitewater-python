@@ -315,6 +315,8 @@ class StoreRow:
     payload: bytes
     applied_cursor: Optional[str] = None
     freshness: Optional[StoreFreshness] = None
+    metadata: Optional[Dict[str, bytes]] = None
+    updated_at_ns: int = 0
 
 
 @dataclass(frozen=True)
