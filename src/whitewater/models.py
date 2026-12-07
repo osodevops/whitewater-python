@@ -316,7 +316,9 @@ class StoreRow:
     applied_cursor: Optional[str] = None
     freshness: Optional[StoreFreshness] = None
     metadata: Optional[Dict[str, bytes]] = None
+    created_at_ns: int = 0
     updated_at_ns: int = 0
+    update_count: int = 0
 
 
 @dataclass(frozen=True)

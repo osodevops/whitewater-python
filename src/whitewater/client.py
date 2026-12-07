@@ -1282,7 +1282,9 @@ class StateStore:
             applied_cursor=row.applied_cursor,
             freshness=row.freshness,
             metadata=row.metadata,
+            created_at_ns=row.created_at_ns,
             updated_at_ns=row.updated_at_ns,
+            update_count=row.update_count,
         )
 
     def _decode_rows(self, rows: StoreRows) -> StoreRows:
@@ -1373,7 +1375,9 @@ class StateStore:
             applied_cursor=response.get("applied_cursor"),
             freshness=_wire.store_freshness(response),
             metadata=_wire.row_metadata(response),
-            updated_at_ns=_wire.row_updated_at_ns(response),
+            created_at_ns=_wire.row_int(response, "created_at_ns"),
+            updated_at_ns=_wire.row_int(response, "updated_at_ns"),
+            update_count=_wire.row_int(response, "update_count"),
         )
 
     def get_by(

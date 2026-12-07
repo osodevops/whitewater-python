@@ -226,8 +226,8 @@ def row_metadata(node: dict):
     return {name: unb64(value) for name, value in raw.items() if isinstance(value, str)}
 
 
-def row_updated_at_ns(node: dict) -> int:
-    value = node.get("updated_at_ns")
+def row_int(node: dict, field: str) -> int:
+    value = node.get(field)
     if value is None:
         return 0
     try:
@@ -242,7 +242,9 @@ def store_row(node: dict) -> StoreRow:
         payload=unb64(node["payload_base64"]),
         applied_cursor=node.get("applied_cursor"),
         metadata=row_metadata(node),
-        updated_at_ns=row_updated_at_ns(node),
+        created_at_ns=row_int(node, "created_at_ns"),
+        updated_at_ns=row_int(node, "updated_at_ns"),
+        update_count=row_int(node, "update_count"),
     )
 
 
@@ -255,7 +257,9 @@ def store_rows(body: dict) -> StoreRows:
             applied_cursor=row.applied_cursor,
             freshness=freshness,
             metadata=row.metadata,
+            created_at_ns=row.created_at_ns,
             updated_at_ns=row.updated_at_ns,
+            update_count=row.update_count,
         )
         for row in (store_row(node) for node in body.get("rows", []))
     ]
