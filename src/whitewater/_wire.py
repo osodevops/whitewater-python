@@ -74,6 +74,8 @@ def feedback(node: Any) -> ServerFeedback:
         max_frame_bytes=node.get("max_frame_bytes", 0),
         hot_key=node.get("hot_key", False),
         route_epoch=node.get("route_epoch", 0),
+        queue_depth=node.get("queue_depth", 0),
+        commit_latency_us=node.get("commit_latency_us", 0),
     )
 
 

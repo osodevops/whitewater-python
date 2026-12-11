@@ -117,6 +117,76 @@ def _key_token(key_bytes: bytes) -> bytes:
     return struct.pack("<4I", v[0] ^ v[8], v[1] ^ v[9], v[2] ^ v[10], v[3] ^ v[11])
 
 
+class VirtualClock:
+    """Injectable virtual clock ('time machine') for deterministic 24-hour replay."""
+
+    SLOTS_PER_DAY = 96
+
+    def __init__(self, start_ns: int = 0) -> None:
+        self._now_ns = int(start_ns)
+
+    def now_ns(self) -> int:
+        return self._now_ns
+
+    def set_ns(self, ns: int) -> None:
+        self._now_ns = int(ns)
+
+    def advance_ms(self, ms: float) -> None:
+        self._now_ns += int(round(ms * 1_000_000))
+
+    def slot_of_day(self) -> int:
+        day_ns = 86_400_000_000_000
+        slot_ns = 900_000_000_000
+        rem = self._now_ns % day_ns
+        return min(self.SLOTS_PER_DAY - 1, rem // slot_ns)
+
+
+class PredictiveAutoTuner:
+    """Adaptive and time-of-day predictive client batch tuner."""
+
+    def __init__(
+        self, clock: VirtualClock, slider: float, max_batch: int, max_linger_ms: float
+    ) -> None:
+        self._clock = clock
+        self._slider = max(0.0, min(1.0, float(slider)))
+        self._max_batch = max(1, int(max_batch))
+        self._max_linger_ms = max(0.0, float(max_linger_ms))
+        self._recent_rate = 0.0
+        self._slot_rates = [0.0] * VirtualClock.SLOTS_PER_DAY
+        self._congestion_clamp = 0
+
+    def observe(
+        self, records: int, window_ms: float, feedback: Optional[ServerFeedback] = None
+    ) -> None:
+        secs = max(0.001, window_ms / 1000.0)
+        rate = records / secs
+        self._recent_rate = self._recent_rate * 0.7 + rate * 0.3
+        slot = self._clock.slot_of_day()
+        prev = self._slot_rates[slot]
+        self._slot_rates[slot] = rate if prev == 0.0 else (prev * 0.6 + rate * 0.4)
+        if feedback is not None and (
+            feedback.hot_key
+            or feedback.pressure > 0.75
+            or feedback.queue_depth > 64
+            or feedback.commit_latency_us > 100_000
+        ):
+            self._congestion_clamp = max(1, feedback.recommended_batch_count or 16)
+        else:
+            self._congestion_clamp = 0
+
+    def evaluate(self, in_flight: int) -> tuple:
+        effective = max(self._recent_rate, self._slot_rates[self._clock.slot_of_day()])
+        if in_flight == 0 and effective < 50.0:
+            return (1, 0.0)
+        intensity = max(0.05, min(1.0, effective / 10_000.0))
+        cap = int(round(self._max_batch * intensity * (0.25 + 0.75 * self._slider)))
+        cap = max(1, min(self._max_batch, cap))
+        if self._congestion_clamp > 0:
+            cap = min(cap, self._congestion_clamp)
+        linger_ms = self._max_linger_ms * intensity * self._slider
+        return (cap, linger_ms)
+
+
 class WriterSessionClient:
     """One named-Writer session: idempotent appends fenced by epoch."""
 

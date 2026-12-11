@@ -12,6 +12,8 @@ from .client import (
     StateStoresClient,
     Subscription,
     SubscriptionMemberClient,
+    PredictiveAutoTuner,
+    VirtualClock,
     WhitewaterClient,
     WriterSessionClient,
 )

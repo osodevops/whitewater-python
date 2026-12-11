@@ -108,6 +108,8 @@ class ServerFeedback:
     max_frame_bytes: int
     hot_key: bool = False
     route_epoch: int = 0
+    queue_depth: int = 0
+    commit_latency_us: int = 0
 
 
 @dataclass(frozen=True)
