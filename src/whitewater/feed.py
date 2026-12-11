@@ -674,13 +674,10 @@ class Feed(Generic[K, V]):
         on ``shop.orders`` declares ``shop.ingest``."""
         writer_name = self._resolve(writer_name)
         self._ensure_writer(writer_name)
-        session_epoch = self._open_writer_session(writer_name)
-        session = self._client._writer(writer_name, session_epoch)
+        session = self._open_writer_session_client(writer_name)
 
         def _reopen():
-            return self._client._writer(
-                writer_name, self._open_writer_session(writer_name)
-            )
+            return self._open_writer_session_client(writer_name)
 
         return FeedWriter(
             session, self.key_codec, self.value_codec, reopen=_reopen
@@ -822,15 +819,21 @@ class Feed(Generic[K, V]):
                 raise
 
     def _open_writer_session(self, writer_name: str) -> int:
+        return self._open_writer_session_client(writer_name)._session_epoch
+
+    def _open_writer_session_client(self, writer_name: str):
         execution = self._client.commands(
             [{"command": "open_writer_session", "writer": writer_name}]
         )
-        epoch = execution.results[0].data.get("session_epoch")
+        data = execution.results[0].data
+        epoch = data.get("session_epoch")
         if not isinstance(epoch, int):
             raise ValueError(
                 f"open_writer_session returned no session_epoch for {writer_name}"
             )
-        return epoch
+        w = self._client._writer(writer_name, epoch)
+        w.apply_route_node(data)
+        return w
 
 
 _SENTINEL = object()

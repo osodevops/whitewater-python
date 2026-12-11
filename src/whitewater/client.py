@@ -9,6 +9,7 @@ shapes mirror the conformance fixture operation vocabulary.
 from __future__ import annotations
 
 import re
+import struct
 import threading
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Union
@@ -63,6 +64,59 @@ def _resource(name: str) -> str:
     return _dotted(name)
 
 
+_BLAKE3_IV = (
+    0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+    0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+)
+
+_BLAKE3_SCHED = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+    (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8),
+    (3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1),
+    (10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6),
+    (12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4),
+    (9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7),
+    (11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13),
+)
+
+
+def _b3g(v: list, a: int, b: int, c: int, d: int, mx: int, my: int) -> None:
+    va = (v[a] + v[b] + mx) & 0xFFFFFFFF
+    vd = v[d] ^ va
+    vd = ((vd >> 16) | (vd << 16)) & 0xFFFFFFFF
+    vc = (v[c] + vd) & 0xFFFFFFFF
+    vb = v[b] ^ vc
+    vb = ((vb >> 12) | (vb << 20)) & 0xFFFFFFFF
+    va = (va + vb + my) & 0xFFFFFFFF
+    vd = vd ^ va
+    vd = ((vd >> 8) | (vd << 24)) & 0xFFFFFFFF
+    vc = (vc + vd) & 0xFFFFFFFF
+    vb = vb ^ vc
+    vb = ((vb >> 7) | (vb << 25)) & 0xFFFFFFFF
+    v[a], v[b], v[c], v[d] = va, vb, vc, vd
+
+
+def _key_token(key_bytes: bytes) -> bytes:
+    padded = key_bytes[:64].ljust(64, bytes(1))
+    m = struct.unpack("<16I", padded)
+    v = [
+        _BLAKE3_IV[0], _BLAKE3_IV[1], _BLAKE3_IV[2], _BLAKE3_IV[3],
+        _BLAKE3_IV[4], _BLAKE3_IV[5], _BLAKE3_IV[6], _BLAKE3_IV[7],
+        _BLAKE3_IV[0], _BLAKE3_IV[1], _BLAKE3_IV[2], _BLAKE3_IV[3],
+        0, 0, min(len(key_bytes), 64), 11,
+    ]
+    for s in _BLAKE3_SCHED:
+        _b3g(v, 0, 4, 8, 12, m[s[0]], m[s[1]])
+        _b3g(v, 1, 5, 9, 13, m[s[2]], m[s[3]])
+        _b3g(v, 2, 6, 10, 14, m[s[4]], m[s[5]])
+        _b3g(v, 3, 7, 11, 15, m[s[6]], m[s[7]])
+        _b3g(v, 0, 5, 10, 15, m[s[8]], m[s[9]])
+        _b3g(v, 1, 6, 11, 12, m[s[10]], m[s[11]])
+        _b3g(v, 2, 7, 8, 13, m[s[12]], m[s[13]])
+        _b3g(v, 3, 4, 9, 14, m[s[14]], m[s[15]])
+    return struct.pack("<4I", v[0] ^ v[8], v[1] ^ v[9], v[2] ^ v[10], v[3] ^ v[11])
+
+
 class WriterSessionClient:
     """One named-Writer session: idempotent appends fenced by epoch."""
 
@@ -71,9 +125,18 @@ class WriterSessionClient:
         self._writer = writer
         self._session_epoch = session_epoch
         self._compression = compression
+        self._route_epoch: int = 0
+        self._routes: List[tuple] = []
+
+    @property
+    def route_epoch(self) -> int:
+        return self._route_epoch
 
     def use_compression(self, enabled: bool = True) -> "WriterSessionClient":
-        return WriterSessionClient(self._transport, self._writer, self._session_epoch, compression=enabled)
+        cloned = WriterSessionClient(self._transport, self._writer, self._session_epoch, compression=enabled)
+        cloned._route_epoch = self._route_epoch
+        cloned._routes = list(self._routes)
+        return cloned
 
     def validate_write(self, key: Optional[bytes], payload: Optional[bytes]) -> None:
         feed = self._transport.schema_registry.feed_for_writer(self._writer)
@@ -103,9 +166,85 @@ class WriterSessionClient:
             body["use_compression"] = True
         return _wire.append_result(self._transport.post("/v1/writers/append", body))
 
+    def apply_route_node(self, node: Any) -> None:
+        if not isinstance(node, dict):
+            return
+        epoch = node.get("route_epoch", 0)
+        raw = node.get("range_routes") or node.get("routes")
+        if not isinstance(raw, list) or not raw:
+            return
+        eps = getattr(self._transport, "_endpoints", [])
+        entries = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            end_hex = item.get("end_exclusive")
+            end_bytes = (
+                bytes.fromhex(end_hex)
+                if isinstance(end_hex, str) and len(end_hex) == 32
+                else None
+            )
+            owner = item.get("owner") or ""
+            owner_base = ""
+            for idx, ep in enumerate(eps):
+                num = str(idx + 1)
+                if owner.endswith("node" + num) or owner.endswith("-" + num):
+                    owner_base = ep
+                    break
+            if not owner_base and eps:
+                owner_base = eps[0]
+            entries.append((end_bytes, owner_base))
+        self._route_epoch = int(epoch) if isinstance(epoch, int) else 0
+        self._routes = entries
+
+    def refresh_routes(self) -> int:
+        response = self._transport.post("/v1/writers/routes", {"writer": self._writer})
+        self.apply_route_node(response)
+        return self._route_epoch
+
+    def _select_route_index(self, key: Optional[bytes]) -> int:
+        routes = self._routes
+        if len(routes) <= 1 or not key:
+            return 0
+        tok = _key_token(key)
+        for idx, (end_bytes, _) in enumerate(routes):
+            if end_bytes is None or tok < end_bytes:
+                return idx
+        return len(routes) - 1
+
     def append_batch(self, records: List[dict]) -> AppendBatchResult:
         """Append many records; each entry takes request_id/key/payload/
         event_time_ns/metadata as in :meth:`append`."""
+        routes = self._routes
+        cached_epoch = self._route_epoch
+        if len(routes) > 1 and len(records) > 1:
+            idx_buckets: List[List[int]] = [[] for _ in routes]
+            rec_buckets: List[List[dict]] = [[] for _ in routes]
+            for i, r in enumerate(records):
+                r_idx = self._select_route_index(r.get("key"))
+                idx_buckets[r_idx].append(i)
+                rec_buckets[r_idx].append(r)
+            if sum(1 for b in rec_buckets if b) > 1:
+                ordered: List[Optional[AppendResult]] = [None] * len(records)
+                last_fb = _wire.feedback({})
+                for r_idx, sub_records in enumerate(rec_buckets):
+                    if not sub_records:
+                        continue
+                    sub = self._send_sub_batch(routes[r_idx][1], sub_records, cached_epoch)
+                    last_fb = sub.feedback
+                    for j, orig_idx in enumerate(idx_buckets[r_idx]):
+                        ordered[orig_idx] = sub.results[j]
+                return AppendBatchResult(results=ordered, feedback=last_fb)  # type: ignore[arg-type]
+        target = (
+            routes[self._select_route_index(records[0].get("key"))][1]
+            if routes and records
+            else ""
+        )
+        return self._send_sub_batch(target, records, cached_epoch)
+
+    def _send_sub_batch(
+        self, target: str, records: List[dict], cached_epoch: int
+    ) -> AppendBatchResult:
         for r in records:
             self.validate_write(r.get("key"), r.get("payload"))
         body = {
@@ -125,10 +264,22 @@ class WriterSessionClient:
         if self._compression:
             for record in body["records"]:
                 record["use_compression"] = True
-        response = self._transport.post("/v1/writers/append-batch", body)
+        if target and hasattr(self._transport, "post_on"):
+            try:
+                response = self._transport.post_on(target, "/v1/writers/append-batch", body)
+            except Unavailable:
+                response = self._transport.post("/v1/writers/append-batch", body)
+        else:
+            response = self._transport.post("/v1/writers/append-batch", body)
+        fb = _wire.feedback(response.get("feedback"))
+        if fb.route_epoch > 0 and cached_epoch > 0 and fb.route_epoch != cached_epoch:
+            try:
+                self.refresh_routes()
+            except Exception:
+                pass
         return AppendBatchResult(
             results=[_wire.append_result(item) for item in response.get("results") or []],
-            feedback=_wire.feedback(response.get("feedback")),
+            feedback=fb,
         )
 
 

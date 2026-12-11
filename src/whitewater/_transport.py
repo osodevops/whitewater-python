@@ -57,6 +57,25 @@ class Transport:
     def post(self, path: str, body: dict) -> Any:
         return self._request("POST", path, body)
 
+    def post_on(self, base: str, path: str, body: dict) -> Any:
+        url = (base or self._endpoint()) + path
+        try:
+            response = self._http.request(
+                "POST",
+                url,
+                json=body,
+                headers={
+                    "authorization": f"Bearer {self._api_key}",
+                    "accept": "application/json",
+                },
+            )
+        except httpx.HTTPError as exc:
+            raise Unavailable(0, None, f"Node unreachable: {exc}") from exc
+        parsed = _parse(response.content)
+        if 200 <= response.status_code < 300:
+            return parsed
+        raise map_error(response.status_code, parsed)
+
 
 def _parse(content: bytes) -> Any:
     if not content:

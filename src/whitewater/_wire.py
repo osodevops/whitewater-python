@@ -73,6 +73,7 @@ def feedback(node: Any) -> ServerFeedback:
         retry_after_ms=node.get("retry_after_ms", 0),
         max_frame_bytes=node.get("max_frame_bytes", 0),
         hot_key=node.get("hot_key", False),
+        route_epoch=node.get("route_epoch", 0),
     )
 
 
