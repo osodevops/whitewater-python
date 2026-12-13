@@ -339,7 +339,7 @@ its committed frontier rather than answering stale. The facade is thin:
 rows live on the Nodes (RF3) and bind the same codecs as feeds.
 `feed.load(start, sink)` remains the lighter one-shot read when you
 don't need named-key projections. See [docs/stores.md](docs/stores.md)
-for the full store guide.
+for the full store guide. Every returned row also exposes optional record Metadata plus built-in lifecycle counters (`row.metadata`, `row.created_at_ns`, `row.updated_at_ns`, and `row.update_count`).
 
 ## Working with Pipes
 

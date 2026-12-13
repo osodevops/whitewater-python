@@ -29,7 +29,7 @@ non-2xx to a `WhitewaterError` subtype by the wire `code` field:
 the server may or may not have applied the write; **retry with the
 same `request_id`**, never a new one).
 
-### `_wire.py`
+### `Wire`
 
 The only place request bodies are built and responses decoded. Keys,
 payloads, and metadata values are base64 `bytes`; `event_time_ns`/
@@ -99,7 +99,7 @@ prefix, so `shop.create_reader("audit", "orders")` produces
 (`shop.create_feed("shop.orders")`) is idempotent: an argument already
 inside the Domain resolves to itself.
 
-### Typed Domains — the friendly door
+## Domains — strongly-typed navigation
 
 A Domain owns every Feed it prefixes (`shop` owns `shop.orders`), so
 `client.domain(name)` returns a strongly-typed facade that navigates the
@@ -118,6 +118,8 @@ namespace instead of concatenating dotted names:
   `writers()`, `subscriptions()`, `pipes()`, `indexes()`,
   `state_stores()`, `describe()`, `history_policy`, `domain_id`,
   `revision`.
+
+### Fluent Readers and Writers
 
 `shop.create_reader(feed)` / `shop.create_writer(feed)` return fluent
 builders instead of executing WCL directly; the two-string form
@@ -219,6 +221,16 @@ consumers: `join` → `claim`/`renew`/`release` → `fetch` → `ack`.
   epoch)` and `append` with a stable `request_id` per logical write.
   `shop.feed("orders").writer("ingest")` does the declare + open in one
   step on the typed facade.
+- **Range-affine owner-direct batching**: `WriterSessionClient` caches
+  `range_routes` and `route_epoch` from `OPEN WRITER SESSION`, partitions
+  multi-range `append_batch` calls by 16-byte BLAKE3 `key_token`
+  directly to each range's Append Owner, and refreshes routes via
+  `POST /v1/writers/routes` whenever `feedback.route_epoch` advances.
+- **Auto-tune & virtual clock**: `PredictiveAutoTuner` and `VirtualClock`
+  ("time machine") adapt batch cap and linger from observed arrival
+  rate, a `[0.0, 1.0]` performance slider, server
+  `queue_depth`/`commit_latency_us` feedback, and a 96-slot daily load
+  curve.
 - **Ad-hoc**: `shop.feed_ops().append(feed, record)` — ephemeral
   writer identity; same request-id dedup rule.
 

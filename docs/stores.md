@@ -5,6 +5,11 @@ RF3-replicated, Fjall-backed, and queryable from any Node. The SDK's
 `StateStore` is a thin facade over it: it holds no rows, keeps no local
 projection, and every operation is an HTTP call with freshness evidence.
 
+## Declaring
+
+Stores live inside Domains like Feeds do — declare through the Domain
+handle and every name resolves inside it:
+
 ```python
 accounts = client.domain("accounts")    # or client.create_domain("accounts")
 store = (accounts.state_store("employees")
@@ -20,7 +25,19 @@ declared at creation; at most `StateStore.MAX_NAMED_KEYS` (10), unique
 or not. A named-key declaration only affects `define`; adding a key to
 an existing store has no effect server-side.
 
-## Writing & `AbstractStoreKeySet`
+## Binding a typed facade
+
+The store carries raw bytes on the wire; `codecs` decide what your
+application sees (`accounts.state_store(name, value_codec=codecs.json())`
+or `accounts.state_store(name)` for raw/UTF-8 access).
+
+### Schema codecs — protobuf and Avro
+
+The Riverbed is bytes-only, so schema formats are a client-side
+concern: pass `codecs.protobuf(...)` or `codecs.avro(...)` when binding
+`accounts.state_store(name, value_codec=...)`.
+
+## Writing & `StoreKeySet`
 
 Define a typed `AbstractStoreKeySet` subclass once for your store's secondary keys so every `put` is strongly typed, or pass keyword arguments / inline builders / dicts:
 
@@ -58,7 +75,8 @@ store.put("user-1", profile,
           named={"passport": "P111", "department": "eng"})
 store.put("user-2", profile2,
           named={"department": "eng"},
-          mutation_id=uuid4())               # caller-owned idempotency
+          mutation_id=uuid4(),
+          metadata={"trace": b"t-1"})        # caller-owned idempotency + optional row Metadata
 store.delete("user-1")
 ```
 
@@ -81,6 +99,10 @@ store.delete("user-1")
 ```python
 row = store.get("user-1")                   # StoreRow | None
 row.payload                                  # bytes
+row.metadata                                 # dict[str, bytes] | None optional row Metadata
+row.created_at_ns                            # int Unix epoch ns when first created
+row.updated_at_ns                            # int Unix epoch ns of last mutation
+row.update_count                             # int monotonic write count (1 on create)
 row.freshness                                # applied_seq / committed_seq
                                              # / behind / served_by
 
