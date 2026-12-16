@@ -31,6 +31,14 @@ The store carries raw bytes on the wire; `codecs` decide what your
 application sees (`accounts.state_store(name, value_codec=codecs.json())`
 or `accounts.state_store(name)` for raw/UTF-8 access).
 
+**Simple primary keys only:** StateStore lookups (`get`, `put`, `delete`,
+`iterate`) match on exact wire bytes, so primary keys must be a simple
+scalar type (`str`, `bytes`, `int`, `bool`, or `uuid.UUID`) bound via a
+simple-key codec (`codecs.utf8()`, `raw()`, `int64()`, `bool_()`,
+`uuid_()`). Passing a class/dataclass, `dict`, or `codecs.json_of(...)`
+as a StateStore key raises `TypeError` (class instances remain supported
+on **Feed** keys).
+
 ### Schema codecs — protobuf and Avro
 
 The Riverbed is bytes-only, so schema formats are a client-side

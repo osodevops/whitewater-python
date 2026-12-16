@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import dataclasses
 import json as _json
-from typing import Any, Callable, Dict, Generic, Optional, Type, TypeVar
+import struct as _struct
+import uuid as _uuid
+from typing import Any, Callable, Dict, Generic, Optional, Type, TypeVar, Union
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -35,7 +37,12 @@ class Codec(Generic[T]):
         raise NotImplementedError
 
 
+SimpleStoreKey = Union[str, bytes, int, bool, _uuid.UUID]
+SIMPLE_KEY_TYPES = (str, bytes, int, bool, _uuid.UUID)
+
+
 class _BytesCodec(Codec[bytes]):
+    _is_simple_key_codec = True
     """Identity codec — raw bytes through to the wire. Encoding is
     deliberately tolerant: ``str`` values take UTF-8 so a raw-bound
     facade still accepts the text shorthand."""
@@ -52,6 +59,7 @@ class _BytesCodec(Codec[bytes]):
 
 
 class _Utf8Codec(Codec[str]):
+    _is_simple_key_codec = True
     """UTF-8 text — the common case for keys and JSON/text payloads.
     Encoding tolerates ``bytes`` (passed through) so mixed call sites
     keep working under the default binding."""
@@ -178,4 +186,98 @@ def for_type(type_: Type[T]) -> Codec[T]:
     return _JsonCodec(type_)
 
 
-__all__ = ["Codec", "raw", "utf8", "json_", "json_of", "of", "for_type"]
+
+
+class _Int64Codec(Codec[int]):
+    _is_simple_key_codec = True
+
+    def encode(self, value: int) -> bytes:
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"int64 key must be an int, got {type(value).__name__}")
+        return _struct.pack(">q", value)
+
+    def decode(self, data: bytes) -> int:
+        if len(data) != 8:
+            raise ValueError(f"int64 key must be 8 bytes, got {len(data)}")
+        return _struct.unpack(">q", data)[0]
+
+
+class _BoolCodec(Codec[bool]):
+    _is_simple_key_codec = True
+
+    def encode(self, value: bool) -> bytes:
+        if not isinstance(value, bool):
+            raise TypeError(f"bool key must be a bool, got {type(value).__name__}")
+        return bytes([1]) if value else bytes([0])
+
+    def decode(self, data: bytes) -> bool:
+        if data == bytes([0]):
+            return False
+        if data == bytes([1]):
+            return True
+        raise ValueError("bool key must be a single 0/1 byte")
+
+
+class _UuidCodec(Codec[_uuid.UUID]):
+    _is_simple_key_codec = True
+
+    def encode(self, value: _uuid.UUID) -> bytes:
+        if not isinstance(value, _uuid.UUID):
+            raise TypeError(f"uuid key must be a uuid.UUID, got {type(value).__name__}")
+        return str(value).encode("utf-8")
+
+    def decode(self, data: bytes) -> _uuid.UUID:
+        return _uuid.UUID(data.decode("utf-8"))
+
+
+_INT64 = _Int64Codec()
+_BOOL = _BoolCodec()
+_UUID = _UuidCodec()
+
+
+def int64() -> Codec[int]:
+    """Signed 64-bit big-endian integer simple-key codec."""
+    return _INT64
+
+
+def bool_() -> Codec[bool]:
+    """Single-byte (0/1) boolean simple-key codec."""
+    return _BOOL
+
+
+def uuid_() -> Codec[_uuid.UUID]:
+    """Canonical lowercase hyphenated UTF-8 UUID simple-key codec."""
+    return _UUID
+
+
+def is_simple_key_type(type_: Any) -> bool:
+    return type_ in (str, bytes, int, bool, _uuid.UUID)
+
+
+def for_simple_key_type(type_: Type[T]) -> Codec[T]:
+    if type_ is str:
+        return _UTF8  # type: ignore[return-value]
+    if type_ is bytes:
+        return _BYTES  # type: ignore[return-value]
+    if type_ is int:
+        return _INT64  # type: ignore[return-value]
+    if type_ is bool:
+        return _BOOL  # type: ignore[return-value]
+    if type_ is _uuid.UUID:
+        return _UUID  # type: ignore[return-value]
+    name = getattr(type_, "__name__", repr(type_))
+    raise TypeError(
+        f"StateStore primary keys must be a simple type (str, bytes, int, bool, or UUID), not {name}; "
+        f"class instances are supported on Feed keys, not StateStore keys"
+    )
+
+
+def require_simple_key_codec(codec: Codec[T]) -> Codec[T]:
+    if getattr(codec, "_is_simple_key_codec", False):
+        return codec
+    raise TypeError(
+        "StateStore primary keys require a simple-key Codec (codecs.utf8(), raw(), int64(), bool_(), or uuid_()); "
+        "class/object codecs are supported on Feed keys, not StateStore keys"
+    )
+
+__all__ = ["Codec", "SimpleStoreKey", "SIMPLE_KEY_TYPES", "raw", "utf8", "int64", "bool_", "uuid_", "json_", "json_of", "of", "for_type", "is_simple_key_type", "for_simple_key_type", "require_simple_key_codec"]

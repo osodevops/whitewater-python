@@ -1090,7 +1090,7 @@ class WhitewaterClient:
             user = store.get("u1").payload            # decoded — never .encode()
         """
         key_codec = key_codec or (
-            codecs.for_type(key_type) if key_type is not None else codecs.utf8()
+            codecs.for_simple_key_type(key_type) if key_type is not None else codecs.utf8()
         )
         value_codec = value_codec or (
             codecs.for_type(value_type) if value_type is not None else codecs.utf8()
@@ -1392,7 +1392,7 @@ class StateStore:
         self._transport = transport
         self.name = _dotted(name)
         self._named_keys: List[NamedKey] = []
-        self._key_codec = key_codec or codecs.utf8()
+        self._key_codec = codecs.require_simple_key_codec(key_codec or codecs.utf8())
         self._value_codec = value_codec or codecs.utf8()
         self._default_key = default_key
         self._key_set_cls = key_set_cls
@@ -1439,9 +1439,17 @@ class StateStore:
             return self._named_keys[0].name
         return self._declared_default_keys.get(self.name, "default")
 
+    def _encode_key(self, key: Any) -> bytes:
+        if not isinstance(key, (str, bytes, bytearray, memoryview, int, bool, uuid.UUID)):
+            raise TypeError(
+                f"StateStore primary keys must be a simple value (str, bytes, int, bool, or UUID), not {type(key).__name__}; "
+                f"class instances are supported on Feed keys, not StateStore keys"
+            )
+        return self._key_codec.encode(key)
+
     def view_types(self, key_type, value_type) -> "StateStore":
-        """``view`` by Python types (``str``/``bytes``/``dict``/classes)."""
-        return self.view(codecs.for_type(key_type), codecs.for_type(value_type))
+        """``view`` by Python types — ``key_type`` must be a simple key type."""
+        return self.view(codecs.for_simple_key_type(key_type), codecs.for_type(value_type))
 
     def add_key(
         self,
@@ -1549,7 +1557,7 @@ class StateStore:
             resolved_named = {self._resolve_default_key_name(): named}
         else:
             resolved_named = named
-        k_bytes = self._key_codec.encode(key)
+        k_bytes = self._encode_key(key)
         p_bytes = self._value_codec.encode(payload)
         self._bound().schema_registry.validate_resource_write(self.name, k_bytes, p_bytes)
         body: Dict[str, Any] = {
@@ -1582,7 +1590,7 @@ class StateStore:
         committed frontier rather than answering stale."""
         body: Dict[str, Any] = {
             "store": self.name,
-            "key_base64": _wire.b64(self._key_codec.encode(key)),
+            "key_base64": _wire.b64(self._encode_key(key)),
             "strict": strict,
         }
         if wait_ms is not None:
@@ -1662,7 +1670,7 @@ class StateStore:
         body: Dict[str, Any] = {
             "store": self.name,
             "mutation_id": str(mutation_id or uuid.uuid4()),
-            "op": {"kind": "delete_row", "key_base64": _wire.b64(self._key_codec.encode(key))},
+            "op": {"kind": "delete_row", "key_base64": _wire.b64(self._encode_key(key))},
         }
         return _wire.mutation_result(
             self._bound().post("/v1/state-stores/mutate", body)
@@ -1677,7 +1685,7 @@ class StateStore:
         set replica transfer serves, pinned to ``pinned_seq``."""
         body: Dict[str, Any] = {"store": self.name}
         if after_key is not None:
-            body["after_key_base64"] = _wire.b64(self._key_codec.encode(after_key))
+            body["after_key_base64"] = _wire.b64(self._encode_key(after_key))
         if limit is not None:
             body["limit"] = limit
         return self._decode_page(_wire.store_page(self._bound().post("/v1/state-stores/iterate", body)))

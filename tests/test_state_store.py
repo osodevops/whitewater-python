@@ -365,3 +365,57 @@ def test_store_key_set_supports_all_inline_styles_and_single_string_fallback(stu
     # 3: Single default string fallback -> maps to first declared key ("passport")
     store.put("emp-6", "frank", "P666")
     assert last_named() == {"passport": "P666"}
+
+
+def test_state_store_rejects_class_instance_keys_while_allowing_simple_keys_and_feed_object_keys():
+    from dataclasses import dataclass
+    from whitewater import codecs
+    import uuid as _uuid
+
+    @dataclass
+    class ObjectKey:
+        tenant: str
+        id: int
+
+    @dataclass
+    class Profile:
+        name: str
+
+    client = WhitewaterClient(["http://127.0.0.1:1"], "dev-key")
+    accounts = client.domain("accounts")
+
+    with pytest.raises(TypeError, match="simple type.*Feed keys"):
+        accounts.state_store("employees", key_type=ObjectKey, value_type=Profile)
+
+    with pytest.raises(TypeError, match="simple-key Codec.*Feed keys"):
+        accounts.state_store("employees", key_codec=codecs.json_of(ObjectKey), value_codec=codecs.json_of(Profile))
+
+    with pytest.raises(TypeError, match="simple-key Codec"):
+        accounts.state_store("employees", key_codec=codecs.json_(), value_codec=codecs.utf8())
+
+    with pytest.raises(TypeError, match="simple-key Codec"):
+        accounts.state_store("employees", key_codec=codecs.of(lambda k: b"", lambda b: k), value_codec=codecs.utf8())
+
+    str_store = accounts.state_store("employees", value_type=Profile)
+    with pytest.raises(TypeError, match="simple type"):
+        str_store.view_types(ObjectKey, Profile)
+    with pytest.raises(TypeError, match="simple-key Codec"):
+        str_store.view(key_codec=codecs.json_of(ObjectKey), value_codec=codecs.json_of(Profile))
+    with pytest.raises(TypeError, match="simple value.*Feed keys"):
+        str_store.put(ObjectKey("t1", 1), Profile("alice"))
+    with pytest.raises(TypeError, match="simple value.*Feed keys"):
+        str_store.get(ObjectKey("t1", 1))
+
+    # Simple key types and codecs accepted and round-trip cleanly
+    for kt in (str, bytes, int, bool, _uuid.UUID):
+        s = accounts.state_store("employees", key_type=kt, value_type=Profile)
+        assert s.name == "accounts.employees"
+
+    assert codecs.int64().decode(codecs.int64().encode(-42)) == -42
+    assert codecs.bool_().decode(codecs.bool_().encode(True)) is True
+    uid = _uuid.uuid4()
+    assert codecs.uuid_().decode(codecs.uuid_().encode(uid)) == uid
+
+    # Feeds continue to allow dataclass/class instances as keys
+    feed = accounts.feed("events", key_type=ObjectKey, value_type=Profile)
+    assert feed.name == "accounts.events"
