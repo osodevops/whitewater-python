@@ -259,3 +259,35 @@ def test_index_predicate_rejects_unsupported_value_types(client):
     with pytest.raises(TypeError):
         client.domain("crm").query_index("byregion",
                            IndexPredicate.exact([object()]))
+
+
+def test_governance_command_builders():
+    from whitewater import (
+        HistoryPolicySpec,
+        clear_history_policy_on_domain,
+        clear_history_policy_on_feed,
+        drop_legal_hold,
+        erase_feed,
+        set_history_policy_on_domain,
+        set_history_policy_on_feed,
+        set_legal_hold,
+        show_history_policies,
+        show_legal_holds,
+    )
+    pol = HistoryPolicySpec(tier_after_ns=1_800_000_000_000, expire_after_ns=604_800_000_000_000, max_retained_bytes=50_000_000_000)
+    c1 = set_history_policy_on_domain("orders", pol)
+    assert c1["command"] == "set_history_policy"
+    assert c1["scope"] == {"kind": "domain", "name": "orders"}
+    assert c1["policy"]["expire_after_ns"] == 604_800_000_000_000
+
+    c2 = set_history_policy_on_feed("orders.events", HistoryPolicySpec(expire_after_ns=86_400_000_000_000))
+    assert c2["scope"] == {"kind": "feed", "name": "orders.events"}
+    assert "tier_after_ns" not in c2["policy"]
+
+    assert clear_history_policy_on_domain("orders")["command"] == "clear_history_policy"
+    assert clear_history_policy_on_feed("orders.events")["scope"]["kind"] == "feed"
+    assert set_legal_hold("orders.events", "litigation-2026")["reason"] == "litigation-2026"
+    assert drop_legal_hold("orders.events")["command"] == "drop_legal_hold"
+    assert erase_feed("orders.pii")["feed"] == "orders.pii"
+    assert show_history_policies() == {"command": "show", "kind": "history_policies"}
+    assert show_legal_holds() == {"command": "show", "kind": "legal_holds"}

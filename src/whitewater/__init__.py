@@ -177,3 +177,16 @@ __all__ = [
 ]
 
 __version__ = "0.1.0.dev0"
+
+from .operations import (
+    HistoryPolicySpec,
+    clear_history_policy_on_domain,
+    clear_history_policy_on_feed,
+    drop_legal_hold,
+    erase_feed,
+    set_history_policy_on_domain,
+    set_history_policy_on_feed,
+    set_legal_hold,
+    show_history_policies,
+    show_legal_holds,
+)

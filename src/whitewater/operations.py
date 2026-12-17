@@ -600,3 +600,71 @@ def decode_hot_keys(body: Dict[str, Any]) -> List[HotKey]:
         for row in body.get("hot_keys") or []
         if isinstance(row, dict)
     ]
+
+
+@dataclass(frozen=True)
+class HistoryPolicySpec:
+    """Retention and tiering policy bound to a Domain or Feed."""
+    tier_after_ns: Optional[int] = None
+    expire_after_ns: Optional[int] = None
+    max_retained_bytes: Optional[int] = None
+
+    def to_wire(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        if self.tier_after_ns is not None:
+            if self.tier_after_ns < 0:
+                raise ValueError("tier_after_ns must be non-negative")
+            out["tier_after_ns"] = int(self.tier_after_ns)
+        if self.expire_after_ns is not None:
+            if self.expire_after_ns < 0:
+                raise ValueError("expire_after_ns must be non-negative")
+            out["expire_after_ns"] = int(self.expire_after_ns)
+        if self.max_retained_bytes is not None:
+            if self.max_retained_bytes < 0:
+                raise ValueError("max_retained_bytes must be non-negative")
+            out["max_retained_bytes"] = int(self.max_retained_bytes)
+        return out
+
+
+def set_history_policy_on_domain(domain: str, policy: HistoryPolicySpec) -> Dict[str, Any]:
+    return {
+        "command": "set_history_policy",
+        "scope": {"kind": "domain", "name": domain},
+        "policy": policy.to_wire(),
+    }
+
+
+def set_history_policy_on_feed(feed: str, policy: HistoryPolicySpec) -> Dict[str, Any]:
+    return {
+        "command": "set_history_policy",
+        "scope": {"kind": "feed", "name": feed},
+        "policy": policy.to_wire(),
+    }
+
+
+def clear_history_policy_on_domain(domain: str) -> Dict[str, Any]:
+    return {"command": "clear_history_policy", "scope": {"kind": "domain", "name": domain}}
+
+
+def clear_history_policy_on_feed(feed: str) -> Dict[str, Any]:
+    return {"command": "clear_history_policy", "scope": {"kind": "feed", "name": feed}}
+
+
+def set_legal_hold(feed: str, reason: Optional[str] = None) -> Dict[str, Any]:
+    return {"command": "set_legal_hold", "feed": feed, "reason": reason}
+
+
+def drop_legal_hold(feed: str) -> Dict[str, Any]:
+    return {"command": "drop_legal_hold", "feed": feed}
+
+
+def erase_feed(feed: str) -> Dict[str, Any]:
+    return {"command": "erase_feed", "feed": feed}
+
+
+def show_history_policies() -> Dict[str, Any]:
+    return {"command": "show", "kind": "history_policies"}
+
+
+def show_legal_holds() -> Dict[str, Any]:
+    return {"command": "show", "kind": "legal_holds"}
