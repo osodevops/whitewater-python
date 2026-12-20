@@ -320,6 +320,7 @@ class _Riverbed:
         return {
             "status": "ok",
             "node_id": _NODE,
+            "storage_node_id": _NODE,
             "members": 1,
             "protocol": {"major": 1, "minor": 0},
             "limits": {
@@ -1010,20 +1011,20 @@ class _Riverbed:
 
     def _create_named(self, table: dict, name: str) -> _NamedResource:
         if name in table:
-            raise _Refusal(400, f"resource already exists: {name}")
+            raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
         item = _NamedResource(name, _uuid(), time.time_ns())
         table[name] = item
         return item
 
     def _create_feed(self, name: str, label: str = "CREATE FEED") -> Tuple[str, str, dict]:
         if name in self.feeds:
-            raise _Refusal(400, f"resource already exists: {name}")
+            raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
         feed = self._ensure_feed(name)
         return label, f"created Feed {name}", self._resource_row("feeds", feed)
 
     def _create_writer(self, name: str, feed_name: str) -> Tuple[str, str, dict]:
         if name in self.writers:
-            raise _Refusal(400, f"resource already exists: {name}")
+            raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
         feed = self._ensure_feed(feed_name)
         writer = _WriterState(name, _uuid(), feed.name, time.time_ns())
         self.writers[name] = writer
@@ -1031,7 +1032,7 @@ class _Riverbed:
 
     def _create_reader(self, name: str, feed_name: str, start) -> Tuple[str, str, dict]:
         if name in self.readers:
-            raise _Refusal(400, f"resource already exists: {name}")
+            raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
         feed = self._ensure_feed(feed_name)
         reader = _ReaderState(name, _uuid(), feed.name, feed.feed_id, start, time.time_ns())
         reader.acknowledged_index = reader.delivered_index = self._start_index(feed, start)
@@ -1042,7 +1043,7 @@ class _Riverbed:
 
     def _create_subscription(self, name: str, source, start) -> Tuple[str, str, dict]:
         if name in self.subscriptions:
-            raise _Refusal(400, f"resource already exists: {name}")
+            raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
         if source[0] == "feed":
             self._ensure_feed(source[1])
         elif source[1] not in self.domains:
@@ -1063,7 +1064,7 @@ class _Riverbed:
     def _define_state_store(self, name: str, source, named_keys: List[dict]) -> Tuple[str, str, dict]:
         store = self.stores.get(name)
         if store is not None and not store.dropped:
-            raise _Refusal(400, f"resource already exists: {name}")
+            raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
         if store is not None and store.dropped:
             raise _Refusal(400, f"StateStore {name} is tombstoned")
         keys: Dict[str, bool] = {}
@@ -1080,7 +1081,7 @@ class _Riverbed:
     def _define_pipe(self, command: dict) -> Tuple[str, str, dict]:
         name = str(command.get("name"))
         if name in self.pipes:
-            raise _Refusal(400, f"resource already exists: {name}")
+            raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
         subscription = str(command.get("subscription"))
         sub = self.subscriptions.get(subscription)
         if sub is None:
@@ -1142,7 +1143,7 @@ class _Riverbed:
             raise _Refusal(400, f"resource not found: {current}")
         if new in table:
             table[current] = item
-            raise _Refusal(400, f"resource already exists: {new}")
+            raise _Refusal(400, f"resource already exists: {new}", "resource.exists")
         item.name = new
         table[new] = item
         if table_name == "feeds":
@@ -1321,7 +1322,7 @@ class _Riverbed:
                     raise _Refusal(400, "WCL syntax error: CREATE INDEX expects ON <feed>")
                 self._ensure_feed(feed_name)
                 if name in self.indexes:
-                    raise _Refusal(400, f"resource already exists: {name}")
+                    raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
                 self.indexes[name] = _IndexState(name, _uuid(), feed_name, [], kind == "UNIQUE", time.time_ns())
                 return "DEFINE INDEX", f"declared Index {name}", self._resource_row("indexes", self.indexes[name])
             raise _Refusal(
@@ -1501,7 +1502,7 @@ class _Riverbed:
         if kind == "define_index":
             name = str(command.get("name"))
             if name in self.indexes:
-                raise _Refusal(400, f"resource already exists: {name}")
+                raise _Refusal(400, f"resource already exists: {name}", "resource.exists")
             feed_name = str(command.get("feed"))
             self._ensure_feed(feed_name)
             self.indexes[name] = _IndexState(name, _uuid(), feed_name, command.get("fields") or [], bool(command.get("unique")), time.time_ns())

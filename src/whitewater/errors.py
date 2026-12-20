@@ -20,6 +20,16 @@ class WhitewaterError(Exception):
         self.status = status
         self.code = code
 
+    @property
+    def is_already_exists(self) -> bool:
+        """True when a create was refused because the resource is already
+        declared (``resource.exists``). Servers that predate the code sent
+        only the message, so a code-less refusal falls back to the server's
+        exact refusal prefix — never a loose text match."""
+        if self.code is not None:
+            return self.code == "resource.exists"
+        return "resource already exists: " in str(self)
+
 
 class Refused(WhitewaterError):
     """Non-retryable refusal (4xx without a more specific code)."""

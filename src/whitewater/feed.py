@@ -37,6 +37,7 @@ from .errors import (
     WhitewaterError,
 )
 from concurrent.futures import Future
+from .models import DEFAULT_MAX_PAGE_SIZE
 from .models import (
     AppendBatchResult,
     AppendResult,
@@ -714,7 +715,7 @@ class Feed(Generic[K, V]):
 
     # ---- readers / subscriptions -------------------------------------------
 
-    def reader(self, reader_name: str, max_page_size: int = 64) -> FeedReader[K, V]:
+    def reader(self, reader_name: str, max_page_size: int = DEFAULT_MAX_PAGE_SIZE) -> FeedReader[K, V]:
         """A session-bound named Reader on this Feed: declares the Reader
         (at BEGINNING) when missing, opens a session, and returns decoded
         messages. ``reader_name`` resolves inside the Feed's Domain."""
@@ -807,15 +808,15 @@ class Feed(Generic[K, V]):
     def _ensure_writer(self, writer_name: str) -> None:
         try:
             self._client._create_writer(writer_name, self.name)
-        except Refused as e:
-            if "exists" not in str(e).lower():
+        except WhitewaterError as e:
+            if not e.is_already_exists:
                 raise
 
     def _ensure_reader(self, reader_name: str, start=None) -> None:
         try:
             self._client._create_reader(reader_name, self.name, start)
-        except Refused as e:
-            if "exists" not in str(e).lower():
+        except WhitewaterError as e:
+            if not e.is_already_exists:
                 raise
 
     def _open_writer_session(self, writer_name: str) -> int:

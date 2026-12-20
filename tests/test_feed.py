@@ -96,7 +96,7 @@ def stub():
             if state["refuse_creates"] and (
                 "CREATE WRITER" in body or "CREATE READER" in body
             ):
-                return 400, {"error": "resource already exists", "code": "conflict"}
+                return 400, {"error": "resource already exists: Writer orders.ingest", "code": "resource.exists"}
             return 200, COMMANDS_OK
         if path == "/v1/admin/commands":
             if "open_writer_session" in body:

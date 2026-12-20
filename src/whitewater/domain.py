@@ -34,7 +34,7 @@ from . import codecs as _codecs
 from .client import _dotted
 from .errors import Refused
 from .feed import Feed, FeedReader, FeedWriter
-from .models import ControlExecution, ReaderStart
+from .models import DEFAULT_MAX_PAGE_SIZE, ControlExecution, ReaderStart
 
 if TYPE_CHECKING:  # pragma: no cover
     from .client import WhitewaterClient
@@ -640,7 +640,7 @@ class ReaderBuilder(Generic[K, V]):
         self._feed = feed
         self._reader_id: Optional[str] = None
         self._start = ReaderStart.beginning()
-        self._max_page_size = 128
+        self._max_page_size = DEFAULT_MAX_PAGE_SIZE
 
     def reader_id(self, reader_id: str) -> "ReaderBuilder[K, V]":
         """The durable Reader identity. Required before open/declare."""

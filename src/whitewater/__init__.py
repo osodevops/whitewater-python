@@ -74,6 +74,7 @@ from .schema_registry import (
     SchemaVersion,
 )
 from .testing import FakeRiverbed
+from .models import DEFAULT_MAX_PAGE_SIZE
 from .models import (
     AppendBatchResult,
     AppendResult,
@@ -103,6 +104,7 @@ from .models import (
 )
 
 __all__ = [
+    "DEFAULT_MAX_PAGE_SIZE",
     "AmbiguousResult",
     "AppendBatchResult",
     "AppendResult",

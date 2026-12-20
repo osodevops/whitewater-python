@@ -199,7 +199,7 @@ def test_subscribe_opens_delivers_acks_and_closes(stub):
 def test_subscribe_reuses_existing_reader_and_reports_stale_session(stub):
     state, url, _lock = stub
     state["wcl_status"] = 400
-    state["wcl_body"] = {"error": "Reader hr.view already exists"}
+    state["wcl_body"] = {"error": "resource already exists: Reader hr.view", "code": "resource.exists"}
     state["open_status"] = 400
     state["open_body"] = {"error": "stale session epoch", "code": "stale_epoch"}
     client = WhitewaterClient(api_key="test-key", endpoints=[url])

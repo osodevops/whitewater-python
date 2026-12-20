@@ -19,6 +19,7 @@ from . import codecs
 from .feed import Feed
 from ._transport import Transport
 from .errors import AmbiguousResult, Conflict, Refused, Unavailable, WhitewaterError
+from .models import DEFAULT_MAX_PAGE_SIZE
 from .models import (
     MAX_NAMED_KEYS,
     AppendBatchResult,
@@ -243,7 +244,6 @@ class WriterSessionClient:
         raw = node.get("range_routes") or node.get("routes")
         if not isinstance(raw, list) or not raw:
             return
-        eps = getattr(self._transport, "_endpoints", [])
         entries = []
         for item in raw:
             if not isinstance(item, dict):
@@ -254,15 +254,9 @@ class WriterSessionClient:
                 if isinstance(end_hex, str) and len(end_hex) == 32
                 else None
             )
-            owner = item.get("owner") or ""
-            owner_base = ""
-            for idx, ep in enumerate(eps):
-                num = str(idx + 1)
-                if owner.endswith("node" + num) or owner.endswith("-" + num):
-                    owner_base = ep
-                    break
-            if not owner_base and eps:
-                owner_base = eps[0]
+            # An owner no configured endpoint reports stays "": the batch
+            # goes to any Node, which forwards. Names are never guessed.
+            owner_base = self._transport.endpoint_for_node(item.get("owner") or "")
             entries.append((end_bytes, owner_base))
         self._route_epoch = int(epoch) if isinstance(epoch, int) else 0
         self._routes = entries
@@ -360,7 +354,7 @@ class ReaderSessionClient:
         self._transport = transport
         self._reader = reader
 
-    def open(self, capacity: int = 64, request_id: Optional[uuid.UUID] = None) -> ReaderSession:
+    def open(self, capacity: int = DEFAULT_MAX_PAGE_SIZE, request_id: Optional[uuid.UUID] = None) -> ReaderSession:
         body = {
             "request_id": str(request_id or uuid.uuid4()),
             "reader": self._reader,
@@ -729,8 +723,8 @@ class Subscription:
         """Declare the Reader when missing; an existing Reader is reused."""
         try:
             client._create_reader(reader_name, feed, start)
-        except Refused as error:
-            if "exists" not in str(error):
+        except WhitewaterError as error:
+            if not error.is_already_exists:
                 raise
 
     def _open_with_retry(self, reader, capacity: int) -> Optional[ReaderSession]:
@@ -1033,7 +1027,7 @@ class WhitewaterClient:
     def _subscription_member(self, subscription: str) -> SubscriptionMemberClient:
         return SubscriptionMemberClient(self._transport, subscription)
 
-    _SUBSCRIBE_CAPACITY = 128
+    _SUBSCRIBE_CAPACITY = DEFAULT_MAX_PAGE_SIZE
 
     def _subscribe(
         self,

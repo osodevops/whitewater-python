@@ -13,6 +13,12 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Union
 
 
+# Default records per page for consumers, subscriptions and Reader
+# builders. Each page costs a durable progress commit, so small pages cap
+# throughput; smaller pages only narrow replay after a crash.
+DEFAULT_MAX_PAGE_SIZE = 1000
+
+
 class Cursor(str):
     """An opaque stream position. Never parse or order these."""
 
