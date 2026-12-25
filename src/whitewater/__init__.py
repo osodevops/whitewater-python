@@ -5,6 +5,15 @@ in the main repository under ``sdk/spec/``.
 """
 
 from . import codecs
+from .async_client import (
+    AsyncDomain,
+    AsyncFeed,
+    AsyncFeedReader,
+    AsyncFeedWriter,
+    AsyncReaderSessionClient,
+    AsyncWhitewaterClient,
+    AsyncWriterSessionClient,
+)
 from .client import (
     FeedClient,
     ReaderSessionClient,
@@ -170,6 +179,13 @@ __all__ = [
     "TemporaryFetchOptions",
     "TemporaryFetchPage",
     "Unavailable",
+    "AsyncDomain",
+    "AsyncFeed",
+    "AsyncFeedReader",
+    "AsyncFeedWriter",
+    "AsyncReaderSessionClient",
+    "AsyncWhitewaterClient",
+    "AsyncWriterSessionClient",
     "WhitewaterClient",
     "WhitewaterError",
     "WriterBuilder",

@@ -8,6 +8,8 @@ shapes mirror the conformance fixture operation vocabulary.
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import struct
 import threading
@@ -191,11 +193,20 @@ class PredictiveAutoTuner:
 class WriterSessionClient:
     """One named-Writer session: idempotent appends fenced by epoch."""
 
-    def __init__(self, transport: Transport, writer: str, session_epoch: int, *, compression: bool = False):
+    def __init__(
+        self,
+        transport: Transport,
+        writer: str,
+        session_epoch: int,
+        *,
+        compression: bool = False,
+        binary_appends: bool = True,
+    ):
         self._transport = transport
         self._writer = writer
         self._session_epoch = session_epoch
         self._compression = compression
+        self._binary_appends = binary_appends
         self._route_epoch: int = 0
         self._routes: List[tuple] = []
 
@@ -204,10 +215,31 @@ class WriterSessionClient:
         return self._route_epoch
 
     def use_compression(self, enabled: bool = True) -> "WriterSessionClient":
-        cloned = WriterSessionClient(self._transport, self._writer, self._session_epoch, compression=enabled)
+        cloned = WriterSessionClient(
+            self._transport,
+            self._writer,
+            self._session_epoch,
+            compression=enabled,
+            binary_appends=self._binary_appends,
+        )
         cloned._route_epoch = self._route_epoch
         cloned._routes = list(self._routes)
         return cloned
+
+    def use_binary(self, enabled: bool = True) -> "WriterSessionClient":
+        cloned = WriterSessionClient(
+            self._transport,
+            self._writer,
+            self._session_epoch,
+            compression=self._compression,
+            binary_appends=enabled,
+        )
+        cloned._route_epoch = self._route_epoch
+        cloned._routes = list(self._routes)
+        return cloned
+
+    def use_json(self, enabled: bool = True) -> "WriterSessionClient":
+        return self.use_binary(not enabled)
 
     def validate_write(self, key: Optional[bytes], payload: Optional[bytes]) -> None:
         feed = self._transport.schema_registry.feed_for_writer(self._writer)
@@ -309,20 +341,72 @@ class WriterSessionClient:
     def _send_sub_batch(
         self, target: str, records: List[dict], cached_epoch: int
     ) -> AppendBatchResult:
+        prepared = []
         for r in records:
             self.validate_write(r.get("key"), r.get("payload"))
+            prepared.append(
+                {
+                    "request_id": r.get("request_id") or uuid.uuid4(),
+                    "key": r.get("key"),
+                    "payload": r["payload"],
+                    "event_time_ns": r.get("event_time_ns"),
+                    "metadata": r.get("metadata") or {},
+                }
+            )
+        if self._binary_appends and isinstance(self._transport, Transport):
+            page = _wire.encode_append_frame_page(
+                self._writer, self._session_epoch, self._compression, prepared
+            )
+            if page is not None:
+                if target:
+                    try:
+                        raw, _ct, route_epoch = self._transport.post_frames_on(
+                            target, "/v1/writers/append-batch", page
+                        )
+                    except Unavailable:
+                        raw, _ct, route_epoch = self._transport.post_frames_on(
+                            "", "/v1/writers/append-batch", page
+                        )
+                else:
+                    raw, _ct, route_epoch = self._transport.post_frames_on(
+                        "", "/v1/writers/append-batch", page
+                    )
+                if len(raw) >= 4 and raw[:4] == b"FSB1":
+                    results, fb = _wire.decode_batch_response_frames(raw, route_epoch)
+                else:
+                    response = json.loads(raw) if raw else {}
+                    fb = _wire.feedback(response.get("feedback"))
+                    if fb.route_epoch == 0 and route_epoch > 0:
+                        fb = _wire.ServerFeedback(
+                            recommended_batch_count=fb.recommended_batch_count,
+                            recommended_batch_bytes=fb.recommended_batch_bytes,
+                            pressure=fb.pressure,
+                            retry_after_ms=fb.retry_after_ms,
+                            max_frame_bytes=fb.max_frame_bytes,
+                            hot_key=fb.hot_key,
+                            route_epoch=route_epoch,
+                            queue_depth=fb.queue_depth,
+                            commit_latency_us=fb.commit_latency_us,
+                        )
+                    results = [_wire.append_result(item) for item in response.get("results") or []]
+                if fb.route_epoch > 0 and cached_epoch > 0 and fb.route_epoch != cached_epoch:
+                    try:
+                        self.refresh_routes()
+                    except Exception:
+                        pass
+                return AppendBatchResult(results=results, feedback=fb)
         body = {
             "records": [
                 _wire.append_request(
-                    r.get("request_id") or uuid.uuid4(),
+                    r["request_id"],
                     self._writer,
                     self._session_epoch,
-                    r.get("key"),
+                    r["key"],
                     r["payload"],
-                    r.get("event_time_ns"),
-                    r.get("metadata") or {},
+                    r["event_time_ns"],
+                    r["metadata"],
                 )
-                for r in records
+                for r in prepared
             ]
         }
         if self._compression:
@@ -751,8 +835,17 @@ class WhitewaterClient:
         api_key: str,
         endpoints: List[str],
         timeout: float = 60.0,
+        *,
+        tls_ca_pem: Optional[Union[str, bytes]] = None,
+        tls_ca_cert_path: Optional[Union[str, os.PathLike]] = None,
     ):
-        self._transport = Transport(endpoints, api_key, timeout)
+        self._transport = Transport(
+            endpoints,
+            api_key,
+            timeout,
+            tls_ca_pem=tls_ca_pem,
+            tls_ca_cert_path=tls_ca_cert_path,
+        )
         self._feeds = FeedClient(self._transport)
         self._state_stores = StateStoresClient(self._transport)
 

@@ -276,3 +276,196 @@ def store_page(body: dict) -> StorePage:
         pinned_seq=body.get("pinned_seq", 0),
         served_by=body.get("served_by", ""),
     )
+
+import struct
+import zlib
+
+FRAMES_MEDIA_TYPE = "application/vnd.whitewater.frames"
+
+
+def encode_append_frame_page(
+    writer: str,
+    session_epoch: int,
+    compression: bool,
+    records: List[dict],
+) -> Optional[bytes]:
+    """Encode records into an FSA1 binary append page, or None if a non-UUID request_id is present."""
+    wb = writer.encode("utf-8")
+    out = bytearray(struct.pack(">I", len(records)))
+    for r in records:
+        rid = r.get("request_id")
+        if isinstance(rid, uuid.UUID):
+            rid_bytes = rid.bytes
+        else:
+            try:
+                rid_bytes = uuid.UUID(str(rid)).bytes
+            except (ValueError, TypeError, AttributeError):
+                return None
+        ev = r.get("event_time_ns")
+        flags = (0x01 if ev is not None else 0) | (0x02 if compression else 0)
+        key = r.get("key")
+        key_bytes = key if key is not None else b""
+        payload = r["payload"]
+        meta = r.get("metadata") or {}
+        body = bytearray()
+        body.extend(b"FSA1")
+        body.extend(struct.pack(">H", len(wb)))
+        body.extend(wb)
+        body.extend(rid_bytes)
+        body.extend(struct.pack(">QB", session_epoch, flags))
+        if ev is not None:
+            body.extend(struct.pack(">q", int(ev)))
+        body.extend(struct.pack(">I", len(key_bytes)))
+        body.extend(key_bytes)
+        body.extend(struct.pack(">I", len(payload)))
+        body.extend(payload)
+        meta_items = sorted(meta.items(), key=lambda kv: kv[0])
+        body.extend(struct.pack(">H", len(meta_items)))
+        for k, v in meta_items:
+            kb = k.encode("utf-8")
+            body.extend(struct.pack(">HI", len(kb), len(v)))
+            body.extend(kb)
+            body.extend(v)
+        crc = zlib.crc32(body) & 0xFFFFFFFF
+        out.extend(struct.pack(">I", len(body)))
+        out.extend(body)
+        out.extend(struct.pack(">I", crc))
+    return bytes(out)
+
+
+def decode_batch_response_frames(body: bytes, route_epoch: int) -> tuple:
+    """Decode an FSB1 binary batch append reply into (List[AppendResult], ServerFeedback)."""
+    if len(body) < 41 or body[:4] != b"FSB1":
+        raise ValueError("invalid FSB1 batch response")
+    count, rec_cnt, rec_bytes, pressure, retry_ms, max_frame, hot_key_b = struct.unpack(
+        ">IIIdQQB", body[4:41]
+    )
+    fb = ServerFeedback(
+        recommended_batch_count=rec_cnt,
+        recommended_batch_bytes=rec_bytes,
+        pressure=pressure,
+        retry_after_ms=retry_ms,
+        max_frame_bytes=max_frame,
+        hot_key=bool(hot_key_b),
+        route_epoch=route_epoch,
+    )
+    pos = 41
+    results: List[AppendResult] = []
+    for _ in range(count):
+        if len(body) - pos < 20:
+            raise ValueError("truncated FSB1 result")
+        msg_id = uuid.UUID(bytes=body[pos : pos + 16])
+        pos += 16
+        dedup = bool(body[pos])
+        item_hot = bool(body[pos + 1])
+        cur_len = struct.unpack(">H", body[pos + 2 : pos + 4])[0]
+        pos += 4
+        if len(body) - pos < cur_len:
+            raise ValueError("truncated FSB1 cursor")
+        cursor = Cursor(body[pos : pos + cur_len].decode("utf-8"))
+        pos += cur_len
+        item_fb = ServerFeedback(
+            recommended_batch_count=fb.recommended_batch_count,
+            recommended_batch_bytes=fb.recommended_batch_bytes,
+            pressure=fb.pressure,
+            retry_after_ms=fb.retry_after_ms,
+            max_frame_bytes=fb.max_frame_bytes,
+            hot_key=item_hot,
+            route_epoch=route_epoch,
+        )
+        results.append(AppendResult(message_id=msg_id, cursor=cursor, deduplicated=dedup, feedback=item_fb))
+    if pos != len(body):
+        raise ValueError("trailing bytes in FSB1 response")
+    return results, fb
+
+
+def decode_append_frame_page_to_dict(raw: bytes) -> dict:
+    """Decode an FSA1 binary page into the JSON dict shape (used by FakeRiverbed & test stubs)."""
+    if len(raw) < 4:
+        raise ValueError("truncated FSA1 page")
+    count = struct.unpack(">I", raw[:4])[0]
+    pos = 4
+    records = []
+    for _ in range(count):
+        body_len = struct.unpack(">I", raw[pos : pos + 4])[0]
+        pos += 4
+        fb = raw[pos : pos + body_len]
+        pos += body_len
+        crc = struct.unpack(">I", raw[pos : pos + 4])[0]
+        pos += 4
+        if (zlib.crc32(fb) & 0xFFFFFFFF) != crc:
+            raise ValueError("corrupt FSA1 checksum")
+        p = 0
+        if fb[:4] != b"FSA1":
+            raise ValueError("not an FSA1 frame")
+        p += 4
+        w_len = struct.unpack(">H", fb[p : p + 2])[0]
+        p += 2
+        writer = fb[p : p + w_len].decode("utf-8")
+        p += w_len
+        req_id = str(uuid.UUID(bytes=fb[p : p + 16]))
+        p += 16
+        epoch, flags = struct.unpack(">QB", fb[p : p + 9])
+        p += 9
+        rec: Dict[str, Any] = {"request_id": req_id, "writer": writer, "session_epoch": epoch}
+        if flags & 0x01:
+            ev = struct.unpack(">q", fb[p : p + 8])[0]
+            p += 8
+            rec["event_time_ns"] = str(ev)
+        if flags & 0x02:
+            rec["use_compression"] = True
+        k_len = struct.unpack(">I", fb[p : p + 4])[0]
+        p += 4
+        if k_len > 0:
+            rec["key_base64"] = b64(fb[p : p + k_len])
+        p += k_len
+        p_len = struct.unpack(">I", fb[p : p + 4])[0]
+        p += 4
+        rec["payload_base64"] = b64(fb[p : p + p_len])
+        p += p_len
+        m_count = struct.unpack(">H", fb[p : p + 2])[0]
+        p += 2
+        meta = {}
+        for _m in range(m_count):
+            n_len, v_len = struct.unpack(">HI", fb[p : p + 6])
+            p += 6
+            name = fb[p : p + n_len].decode("utf-8")
+            p += n_len
+            meta[name] = b64(fb[p : p + v_len])
+            p += v_len
+        rec["metadata_base64"] = meta
+        records.append(rec)
+    return {"records": records}
+
+
+def encode_batch_response_frames(reply: dict) -> bytes:
+    """Encode a JSON append-batch reply dict as FSB1 binary bytes."""
+    results = reply.get("results") or []
+    fb = reply.get("feedback") or {}
+    out = bytearray(
+        struct.pack(
+            ">4sIIIdQQB",
+            b"FSB1",
+            len(results),
+            int(fb.get("recommended_batch_count") or 0),
+            int(fb.get("recommended_batch_bytes") or 0),
+            float(fb.get("pressure") or 0.0),
+            int(fb.get("retry_after_ms") or 0),
+            int(fb.get("max_frame_bytes") or 0),
+            1 if fb.get("hot_key") else 0,
+        )
+    )
+    for item in results:
+        mid = uuid.UUID(str(item.get("message_id") or "00000000-0000-0000-0000-000000000000")).bytes
+        cur = str(item.get("cursor") or "").encode("utf-8")
+        out.extend(mid)
+        out.extend(
+            struct.pack(
+                ">BBH",
+                1 if item.get("deduplicated") else 0,
+                1 if (item.get("feedback") or {}).get("hot_key") else 0,
+                len(cur),
+            )
+        )
+        out.extend(cur)
+    return bytes(out)

@@ -44,6 +44,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
+from . import _wire
+
 if TYPE_CHECKING:
     from .client import WhitewaterClient
 
@@ -261,6 +263,8 @@ class _Riverbed:
         self.roles: Dict[str, _NamedResource] = {}
         # request_id -> committed ControlExecution body (WCL + commands).
         self.control_requests: Dict[str, dict] = {}
+        self.binary_append_batches: int = 0
+        self.route_epoch: int = 1
         # (path, request_id) -> response body for idempotent session ops.
         self.op_requests: Dict[Tuple[str, str], dict] = {}
         self.calls: List[Tuple[str, str, Any]] = []
@@ -1583,6 +1587,10 @@ class _Riverbed:
 
 _Riverbed._POSTS = {
     "/v1/writers/append": _Riverbed._writer_append,
+    "/v1/writers/routes": lambda self, _b: {
+        "route_epoch": self.route_epoch,
+        "range_routes": [{"range_id": "r1", "owner": _NODE, "end_exclusive": None}],
+    },
     "/v1/writers/append-batch": _Riverbed._writer_append_batch,
     "/v1/feeds/append": _Riverbed._feed_append,
     "/v1/readers/open": _Riverbed._reader_open,
@@ -1607,18 +1615,45 @@ def _handler(riverbed: _Riverbed):
         def _serve(self, method: str) -> None:
             length = int(self.headers.get("content-length") or 0)
             raw = self.rfile.read(length) if length else b""
+            ct = (self.headers.get("content-type") or "").lower()
+            accept = (self.headers.get("accept") or "").lower()
+            is_frames = (
+                ct.startswith(_wire.FRAMES_MEDIA_TYPE)
+                and self.path == "/v1/writers/append-batch"
+            )
+            wants_frames = (
+                _wire.FRAMES_MEDIA_TYPE in accept
+                and self.path == "/v1/writers/append-batch"
+            )
             body: Any = {}
             if raw:
-                try:
-                    body = json.loads(raw)
-                except ValueError:
-                    status, payload = 400, {"error": "request body must be JSON"}
-                    self._reply(status, payload)
-                    return
+                if is_frames:
+                    try:
+                        body = _wire.decode_append_frame_page_to_dict(raw)
+                        riverbed.binary_append_batches += 1
+                    except Exception as exc:
+                        self._reply(400, {"error": f"invalid FSA1 frame: {exc}"})
+                        return
+                else:
+                    try:
+                        body = json.loads(raw)
+                    except ValueError:
+                        status, payload = 400, {"error": "request body must be JSON"}
+                        self._reply(status, payload)
+                        return
             try:
                 status, payload = riverbed.handle(method, self.path, body)
             except Exception as exc:  # a fake bug should read as a server failure
                 status, payload = 500, {"error": f"FakeRiverbed internal error: {exc}"}
+            if status == 200 and wants_frames and isinstance(payload, dict):
+                encoded = _wire.encode_batch_response_frames(payload)
+                self.send_response(200)
+                self.send_header("content-type", _wire.FRAMES_MEDIA_TYPE)
+                self.send_header("x-whitewater-route-epoch", str(riverbed.route_epoch))
+                self.send_header("content-length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+                return
             self._reply(status, payload)
 
         def _reply(self, status: int, payload: Any) -> None:
@@ -1681,6 +1716,13 @@ class FakeRiverbed:
             daemon=True,
         )
         self._thread.start()
+
+    @property
+    def binary_append_batches(self) -> int:
+        return self._riverbed.binary_append_batches
+
+    def set_route_epoch(self, epoch: int) -> None:
+        self._riverbed.route_epoch = epoch
 
     @property
     def endpoints(self) -> List[str]:

@@ -157,7 +157,12 @@ def stub():
     class Handler(BaseHTTPRequestHandler):
         def _handle(self):
             length = int(self.headers.get("content-length", 0))
-            body = self.rfile.read(length).decode() if length else ""
+            raw = self.rfile.read(length) if length else b""
+            if raw and (self.headers.get("content-type") or "").startswith("application/vnd.whitewater.frames"):
+                from whitewater import _wire as _ww_wire
+                body = json.dumps(_ww_wire.decode_append_frame_page_to_dict(raw))
+            else:
+                body = raw.decode() if raw else ""
             with lock:
                 state["paths"].append(self.path.split("?")[0])
                 state["bodies"].append(body)
